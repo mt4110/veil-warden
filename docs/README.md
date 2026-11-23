@@ -43,7 +43,8 @@ Cloudflareのアカウント登録・組織参加・デプロイは不要です�
 | [貢献ガイド](../CONTRIBUTING.md) | 変更提案、確認、PRの説明 |
 | [開発ガイドライン](GUIDELINES.md) | 変更範囲、設計境界、検証と公開の条件 |
 | [変更履歴](../CHANGELOG.md) | 未リリースの機能概要と、今後の公開履歴の記録方法 |
-| [ライセンス](../LICENSE.md) | MIT本文と第三者の扱い |
+| [ライセンス](../LICENSE.md) | MIT本文 |
+| [補足と第三者の扱い](../NOTICE.md) | 日本語補足と第三者依存の扱い |
 | [veil-rsのMIT帰属](third-party/veil-rs-MIT.txt) | 固定したエンジンのライセンス本文 |
 
 ## 進捗と研究

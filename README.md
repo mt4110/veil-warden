@@ -186,7 +186,7 @@ sudo bpftool -j link show
 
 ## 文書とOSSの案内
 
-[ドキュメント一覧](docs/README.md)に全資料を目的別にまとめています。[変更履歴](CHANGELOG.md)、[セキュリティ報告](SECURITY.md)、[ライセンス](LICENSE.md)、[第三者の帰属](docs/third-party/veil-rs-MIT.txt)もこちらから辿れます。
+[ドキュメント一覧](docs/README.md)に全資料を目的別にまとめています。[変更履歴](CHANGELOG.md)、[セキュリティ報告](SECURITY.md)、[ライセンス](LICENSE.md)、[補足と第三者の扱い](NOTICE.md)、[第三者の帰属](docs/third-party/veil-rs-MIT.txt)もこちらから辿れます。
 
 ## 開発時の検証
 

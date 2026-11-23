@@ -16,6 +16,7 @@ Linux用の名前付き出力 `veil-warden` に、同一のNix sourceから構�
 | `lib/veil-warden/veil-warden-ebpf` | pinned nightlyで構築するbpfel/v3オブジェクト |
 | `share/veil-warden/manifest.json` | source store path、system、イベントABI、両ファイルのSHA-256、導入不可の状態 |
 | `share/veil-warden/LICENSE.md` | プロジェクトのライセンス |
+| `share/veil-warden/NOTICE.md` | 日本語補足と第三者の扱い |
 | `share/veil-warden/README.md` | この手順書 |
 
 CLIとBPFの独立ビルド出力は `warden-cli` と `warden-ebpf` です。

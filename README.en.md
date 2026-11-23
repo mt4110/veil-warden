@@ -119,6 +119,7 @@ The detailed guides are currently in Japanese:
 - [Safety rationale and limitations](docs/SAFETY.md)
 - [Security policy](SECURITY.md)
 - [MIT license](LICENSE.md)
+- [Notice and third-party terms](NOTICE.md)
 - [Contributing](CONTRIBUTING.md)
 - [Roadmap](docs/ROADMAP.md), [architecture](docs/ARCHITECTURE.md), and [M0 evidence](milestones/00-sandbox/README.md)
 
@@ -151,4 +152,4 @@ Run from an interactive terminal with both VMs started and artifacts built. The 
 
 ## OSS information
 
-See the [changelog](CHANGELOG.md), [security policy](SECURITY.md), [license](LICENSE.md), and [third-party attribution](docs/third-party/veil-rs-MIT.txt). The [documentation index](docs/README.md) links every guide and milestone. Research candidates do not authorize implementation.
+See the [changelog](CHANGELOG.md), [security policy](SECURITY.md), [license](LICENSE.md), [notice and third-party terms](NOTICE.md), and [third-party attribution](docs/third-party/veil-rs-MIT.txt). The [documentation index](docs/README.md) links every guide and milestone. Research candidates do not authorize implementation.

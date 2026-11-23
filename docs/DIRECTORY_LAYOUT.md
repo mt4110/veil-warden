@@ -9,7 +9,8 @@ veil-warden/
 ├── README.md                       # 日本語の入口
 ├── README.en.md                    # 英語の入口
 ├── SECURITY.md                     # セキュリティ方針
-├── LICENSE.md                      # MIT 本文と日本語補足
+├── LICENSE.md                      # MIT 本文
+├── NOTICE.md                       # 日本語補足と第三者の扱い
 ├── CONTRIBUTING.md                 # 貢献ガイド
 ├── SUPPORT.md                      # 質問、不具合、参加
 ├── CHANGELOG.md                    # 未リリースの変更履歴

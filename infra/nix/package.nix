@@ -106,6 +106,7 @@ let
         cp ${cli}/bin/veil-warden "$out/bin/veil-warden"
         cp ${bpf}/lib/veil-warden/veil-warden-ebpf "$out/lib/veil-warden/"
         cp ${src}/LICENSE.md "$out/share/veil-warden/LICENSE.md"
+        cp ${src}/NOTICE.md "$out/share/veil-warden/NOTICE.md"
         cp ${src}/docs/NIX_PREFLIGHT.md "$out/share/veil-warden/README.md"
         python3 - "$out" <<'PY'
         import hashlib, json, pathlib, re, sys
