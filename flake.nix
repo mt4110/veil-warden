@@ -97,7 +97,7 @@
             src = cleanSource;
             cargoLock = {
               lockFile = ./Cargo.lock;
-              outputHashes."veil-config-0.17.0" = "sha256-Kcdik2+N8Tqw2j3yhrMcuE1CrAqutu9pmmXMn9HGRmI=";
+              outputHashes."veil-config-0.22.2" = "sha256-K81NbPJYPsxBsbz6B+sueMAmm86+yEhrQqwIgBO2k4U=";
             };
             cargoBuildFlags = [
               "-p"

@@ -75,7 +75,7 @@ ratatui=0.30.2、crossterm=0.29.0をCargo.tomlで厳密指定し、推移依存�
 
 ## M5の一次資料
 
-- [veil-rs固定コミット](https://github.com/mt4110/veil-rs/tree/83592f5cfb73059f3eaadefcb98bb38262f2ff78)：Cargoで実際に取得した0.17.0のlib.rs、rules/builtin.rs、model/mod.rs、scanner/mod.rs、rules/default/secrets.tomlとLICENSE-MITを確認。隣接checkoutの未コミット変更は利用しない。
+- [veil-rs固定コミット](https://github.com/mt4110/veil-rs/tree/b452e3bdefd967efaffcf50d3a573c63c5eb12d4)：Cargoで実際に取得した0.22.2のlib.rs、rules/builtin.rs、model/mod.rs、scanner/mod.rs、rules/default/secrets.tomlとLICENSE-MITを確認。隣接checkoutの未コミット変更は利用しない。
 - [rustix 1.1.5 process API](https://docs.rs/rustix/1.1.5/rustix/process/index.html)：固定版のレジストリソースでもdumpable、parent-death signal、setrlimitを確認。
 - [Linux getrlimit](https://www.man7.org/linux/man-pages/man2/getrlimit.2.html)：仮想アドレス空間とCPU・core制限の意味。256 MiBはRSSの計測値ではない。
 
