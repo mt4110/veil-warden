@@ -236,7 +236,8 @@ sudo veil-warden policy --allow-any-host remove 127.0.0.1 19999
   - 短命プロセスでは非同期出力スレッドが `/proc/<tgid>/comm` を読む前に終了するため、`comm="unknown"`, `comm_status="unavailable"` となることがあります（K03 の設計上の制約どおり）。
   - 現行のフックは新規 TCP 接続（`connect4` / `connect6`）と送信 SKB カウンタ、および明示した 1 プロセスの単発 `argv` 評価のみです。ファイル読み取り（`openat` 等）や子プロセス親子追跡（`execve` / `fork`）は未実装です。
   - 最小コンテナには `/run` がなくロックファイル作成に事前ディレクトリが必要でした（一般の Linux では通常存在します）。
-  - 本ブランチでの Linux `x86_64` 実機検証、cgroup の symlink 競合（TOCTOU）に対する `openat` + `O_NOFOLLOW | O_DIRECTORY` 硬化、systemd 常駐（M6 後半）、配布署名・SBOM（W2）は未実施です。
+  - 本ブランチでの Linux `x86_64` 実機検証、systemd 常駐（M6 後半）、配布署名・SBOM（W2）は未実施です。
+  - cgroup の open 経路は `rustix::fs::openat`（`O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`）で各階層を辿り、返った FD をそのまま attach に渡して symlink 競合（TOCTOU）を抑止します。
 
 ## 文書とOSSの案内
 

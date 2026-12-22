@@ -23,7 +23,7 @@ use veil_warden_common::{ENFORCE, STAT_ATTEMPTS, STAT_DENIED, STAT_EMITTED, STAT
 type Error = Box<dyn std::error::Error>;
 type StatsMap = PerCpuArray<MapData, u64>;
 
-pub fn run(options: Options, stop: &Arc<AtomicBool>) -> Result<(), Error> {
+pub fn run(options: Options, stop: &Arc<AtomicBool>, cgroup: File) -> Result<(), Error> {
     let (mut ui, mut commands) = if options.tui {
         let (ui, commands) =
             crate::tui::runtime::Ui::start(options.enforce, options.cgroup.clone(), stop.clone())?;
@@ -35,7 +35,7 @@ pub fn run(options: Options, stop: &Arc<AtomicBool>) -> Result<(), Error> {
         .enable_io()
         .enable_time()
         .build()?
-        .block_on(observe(options, stop, ui.as_ref(), &mut commands));
+        .block_on(observe(options, stop, cgroup, ui.as_ref(), &mut commands));
     let frontend = if let Some(ui) = ui.as_mut() {
         if let Err(error) = &result {
             ui.state(|s| s.error = Some(error.to_string()))?;
@@ -108,12 +108,12 @@ fn queue_event(
 async fn observe(
     options: Options,
     stop: &AtomicBool,
+    cgroup: File,
     ui: Option<&crate::tui::runtime::Ui>,
     commands: &mut Option<mpsc::Receiver<crate::tui::Command>>,
 ) -> Result<(), Error> {
     let instance = File::create("/run/veil-warden-connect.lock")?;
     instance.try_lock()?;
-    let cgroup = File::open(crate::scope::cgroup_path(&options.cgroup))?;
     if let Some(target) = options.scan_argv {
         let summary = crate::scan::run(target, &options.cgroup, options.allow_any_host);
         if let Some(ui) = ui {

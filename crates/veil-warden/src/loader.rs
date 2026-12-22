@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 use crate::cli::{Mode, Options};
-use crate::scope::{self, CGROUP_ROOT};
+use crate::scope;
 use aya::{
     Ebpf,
     maps::PerCpuArray,
@@ -41,29 +41,27 @@ pub fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
     {
         return Err("counter requires Linux >=5.7; connect RingBuf requires >=5.8".into());
     }
-    let cgroup_path = scope::cgroup_path(&options.cgroup);
-    if !scope::non_symlink_directory(std::path::Path::new(CGROUP_ROOT), &options.cgroup)
-        || fs::canonicalize(&cgroup_path)? != cgroup_path
-    {
-        return Err("target cgroup must be an existing non-symlink directory".into());
-    }
+    let cgroup = scope::open_cgroup_dir(&options.cgroup)?;
     // Install handlers before attaching. SIGKILL relies on kernel FD closure.
     let stop = Arc::new(AtomicBool::new(false));
     let int = signal_hook::flag::register(signal_hook::consts::SIGINT, stop.clone())?;
     let term = signal_hook::flag::register(signal_hook::consts::SIGTERM, stop.clone())?;
     let result = match options.mode {
-        Mode::Counter => observe(options, &stop),
-        Mode::Connect => crate::events::run(options, &stop),
+        Mode::Counter => observe(options, &stop, cgroup),
+        Mode::Connect => crate::events::run(options, &stop, cgroup),
     };
     signal_hook::low_level::unregister(int);
     signal_hook::low_level::unregister(term);
     result
 }
-fn observe(options: Options, stop: &AtomicBool) -> Result<(), Box<dyn std::error::Error>> {
+fn observe(
+    options: Options,
+    stop: &AtomicBool,
+    cgroup: File,
+) -> Result<(), Box<dyn std::error::Error>> {
     let instance = File::create("/run/veil-warden-counter.lock")?;
     instance.try_lock()?;
     let cgroup_path = scope::cgroup_path(&options.cgroup);
-    let cgroup = File::open(&cgroup_path)?;
     let mut bpf = Ebpf::load_file(&options.object)?;
     let program: &mut CgroupSkb = bpf
         .program_mut("count_egress")

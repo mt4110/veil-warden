@@ -46,6 +46,26 @@ pub fn cgroup_path(scope: &str) -> PathBuf {
     Path::new(CGROUP_ROOT).join(scope.trim_start_matches('/'))
 }
 
+#[cfg(target_os = "linux")]
+pub fn open_dir_chain(mount: &Path, scope: &str) -> std::io::Result<std::fs::File> {
+    use rustix::fs::{Mode, OFlags, open, openat};
+    use std::io;
+    validate_scope(scope).map_err(|msg| io::Error::new(io::ErrorKind::InvalidInput, msg))?;
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let mut dir = open(mount, flags, Mode::empty())
+        .map_err(|e| io::Error::from_raw_os_error(e.raw_os_error()))?;
+    for part in scope.trim_start_matches('/').split('/') {
+        dir = openat(&dir, part, flags, Mode::empty())
+            .map_err(|e| io::Error::from_raw_os_error(e.raw_os_error()))?;
+    }
+    Ok(dir.into())
+}
+
+#[cfg(target_os = "linux")]
+pub fn open_cgroup_dir(scope: &str) -> std::io::Result<std::fs::File> {
+    open_dir_chain(Path::new(CGROUP_ROOT), scope)
+}
+
 pub fn non_symlink_directory(mount: &Path, scope: &str) -> bool {
     if validate_scope(scope).is_err() {
         return false;
@@ -113,5 +133,32 @@ mod tests {
             cgroup_path("/system.slice/app.service"),
             PathBuf::from("/sys/fs/cgroup/system.slice/app.service")
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn open_dir_chain_rejects_symlinks_and_opens_nested_service() {
+        let base = std::env::temp_dir().join(format!(
+            "warden-scope-openat-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let real = base.join("system.slice").join("app.service");
+        std::fs::create_dir_all(&real).unwrap();
+        assert!(open_dir_chain(&base, "/system.slice/app.service").is_ok());
+
+        let link = base.join("system.slice").join("link.service");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let err = open_dir_chain(&base, "/system.slice/link.service").unwrap_err();
+        assert!(err.raw_os_error().is_some());
+
+        let root_link = base.join("symlink-mount");
+        std::os::unix::fs::symlink(&base, &root_link).unwrap();
+        assert!(open_dir_chain(&root_link, "/system.slice/app.service").is_err());
+
+        assert!(open_dir_chain(&base, "/system.slice").is_err());
     }
 }
