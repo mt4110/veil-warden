@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 //! Read-only preliminary checks. Missing evidence never implies compatibility.
+pub(crate) use crate::scope::{CGROUP_ROOT, TEST_SCOPE, non_symlink_directory, validate_scope};
 use std::{fs::File, io::Read, path::Path};
-const TEST_SCOPE: &str = "/warden.slice/warden-test.slice";
 const LIMIT: u64 = 65536;
 
 pub fn help() {
@@ -62,37 +62,6 @@ fn parse(args: &[String]) -> Result<Request, &'static str> {
         service,
         japanese,
     })
-}
-pub(crate) fn validate_scope(scope: &str) -> Result<(), &'static str> {
-    if !scope.starts_with('/') || scope.len() > 1024 || scope.ends_with('/') {
-        return Err("invalid cgroup path / cgroupパスが不正です");
-    }
-    let components: Vec<_> = scope[1..].split('/').collect();
-    if components.iter().any(|c| {
-        c.is_empty()
-            || *c == "."
-            || *c == ".."
-            || !c
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"_.@:-".contains(&b))
-    }) {
-        return Err("unsupported cgroup path / 未対応のcgroupパスです");
-    }
-    let leaf = components.last().ok_or("empty scope")?;
-    if !leaf.ends_with(".service") && scope != TEST_SCOPE {
-        return Err(
-            "select one service, not a parent slice / 親sliceではなく1サービスを指定してください",
-        );
-    }
-    if components.iter().any(|c| {
-        matches!(*c, "ssh.service" | "sshd.service" | "init.scope")
-            || c.starts_with("veil-warden")
-            || c.starts_with("ssh@")
-            || c.starts_with("sshd@")
-    }) {
-        return Err("management/self scope is excluded / 管理経路・自身は対象外です");
-    }
-    Ok(())
 }
 pub(crate) fn read_bounded(path: &Path) -> Option<String> {
     let file = File::open(path).ok()?;
@@ -180,22 +149,6 @@ fn evaluate(
         },
     ]
 }
-pub(crate) fn non_symlink_directory(mount: &Path, scope: &str) -> bool {
-    if validate_scope(scope).is_err() {
-        return false;
-    }
-    let mut path = mount.to_path_buf();
-    if !std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir() && !m.is_symlink()) {
-        return false;
-    }
-    for part in scope[1..].split('/') {
-        path.push(part);
-        if !std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir() && !m.is_symlink()) {
-            return false;
-        }
-    }
-    true
-}
 pub fn run(args: &[String]) -> i32 {
     if args == ["--help"] || args == ["-h"] {
         help();
@@ -228,7 +181,7 @@ pub fn run(args: &[String]) -> i32 {
     } else {
         None
     };
-    let mount = Path::new("/sys/fs/cgroup");
+    let mount = Path::new(CGROUP_ROOT);
     let checks = evaluate(
         linux,
         std::env::consts::ARCH,

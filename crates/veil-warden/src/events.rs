@@ -23,9 +23,10 @@ use veil_warden_common::{ENFORCE, STAT_ATTEMPTS, STAT_DENIED, STAT_EMITTED, STAT
 type Error = Box<dyn std::error::Error>;
 type StatsMap = PerCpuArray<MapData, u64>;
 
-pub fn run(options: Options, stop: &Arc<AtomicBool>) -> Result<(), Error> {
+pub fn run(options: Options, stop: &Arc<AtomicBool>, cgroup: File) -> Result<(), Error> {
     let (mut ui, mut commands) = if options.tui {
-        let (ui, commands) = crate::tui::runtime::Ui::start(options.enforce, stop.clone())?;
+        let (ui, commands) =
+            crate::tui::runtime::Ui::start(options.enforce, options.cgroup.clone(), stop.clone())?;
         (Some(ui), Some(commands))
     } else {
         (None, None)
@@ -34,7 +35,7 @@ pub fn run(options: Options, stop: &Arc<AtomicBool>) -> Result<(), Error> {
         .enable_io()
         .enable_time()
         .build()?
-        .block_on(observe(options, stop, ui.as_ref(), &mut commands));
+        .block_on(observe(options, stop, cgroup, ui.as_ref(), &mut commands));
     let frontend = if let Some(ui) = ui.as_mut() {
         if let Err(error) = &result {
             ui.state(|s| s.error = Some(error.to_string()))?;
@@ -107,22 +108,21 @@ fn queue_event(
 async fn observe(
     options: Options,
     stop: &AtomicBool,
+    cgroup: File,
     ui: Option<&crate::tui::runtime::Ui>,
     commands: &mut Option<mpsc::Receiver<crate::tui::Command>>,
 ) -> Result<(), Error> {
     let instance = File::create("/run/veil-warden-connect.lock")?;
     instance.try_lock()?;
-    let cgroup = File::open("/sys/fs/cgroup/warden.slice/warden-test.slice")?;
     if let Some(target) = options.scan_argv {
-        let summary = crate::scan::run(target);
+        let summary = crate::scan::run(target, &options.cgroup, options.allow_any_host);
         if let Some(ui) = ui {
             ui.state(|s| s.scan = Some(summary))?;
         } else {
             writeln!(
                 io::stdout(),
-                "scan pid={} start_ticks={} {summary}",
-                target.pid,
-                target.start_ticks
+                "{}",
+                output::format_scan(options.log_format, target, summary)
             )?;
         }
     }
@@ -149,13 +149,26 @@ async fn observe(
             .name("connect-names".into())
             .spawn(move || crate::tui::runtime::worker(rx, rows, dropped))?
     } else {
+        let log_format = options.log_format;
         std::thread::Builder::new()
             .name("connect-output".into())
-            .spawn(move || output::worker(rx))?
+            .spawn(move || output::worker(rx, log_format))?
     };
     let result = async {
         if let Some(ui)=ui {let rules=policy.rules()?;ui.state(|s|{s.ready=true;s.rules=rules;})?;} else {
-        writeln!(io::stdout(),"attached mode=connect scope=/warden.slice/warden-test.slice links=2 observation=attempt_only policy_mode={}",if options.enforce {"enforce"}else{"observe"})?;
+        writeln!(
+            io::stdout(),
+            "{}",
+            output::format_attached(
+                options.log_format,
+                "connect",
+                &options.cgroup,
+                2,
+                "attempt_only",
+                if options.enforce { "enforce" } else { "observe" },
+                options.allow_any_host,
+            )
+        )?;
         io::stdout().flush()?; }
         let start=Instant::now(); let mut last_stats=start;
         let mut tick=tokio::time::interval(Duration::from_millis(20));
@@ -223,7 +236,11 @@ async fn observe(
     result?;
     output_result?;
     if ui.is_none() {
-        writeln!(io::stdout(), "detached mode=connect")?;
+        writeln!(
+            io::stdout(),
+            "{}",
+            output::format_detached(options.log_format, "connect")
+        )?;
     }
     Ok(())
 }

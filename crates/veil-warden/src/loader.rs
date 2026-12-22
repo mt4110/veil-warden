@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 use crate::cli::{Mode, Options};
+use crate::scope;
 use aya::{
     Ebpf,
     maps::PerCpuArray,
@@ -15,12 +16,16 @@ use std::{
     time::Instant,
 };
 use veil_warden_common::COUNTER_INDEX;
-const SCOPE: &str = "/sys/fs/cgroup/warden.slice/warden-test.slice";
 
 pub fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
-    if fs::read_to_string("/etc/hostname")?.trim() != "veil-warden-sandbox" {
-        return Err("loader is restricted to the dedicated veil-warden-sandbox VM".into());
+    let hostname = fs::read_to_string("/etc/hostname").ok();
+    if !scope::host_allowed(hostname.as_deref(), options.allow_any_host) {
+        return Err(
+            "loader is restricted to veil-warden-sandbox unless --allow-any-host and --cgroup are set"
+                .into(),
+        );
     }
+    scope::validate_scope(&options.cgroup)?;
     let release = fs::read_to_string("/proc/sys/kernel/osrelease")?;
     let mut parts = release.trim().split('.');
     let version = (
@@ -36,25 +41,27 @@ pub fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
     {
         return Err("counter requires Linux >=5.7; connect RingBuf requires >=5.8".into());
     }
-    if fs::canonicalize(SCOPE)? != std::path::Path::new(SCOPE) {
-        return Err("test cgroup must not be a symlink".into());
-    }
+    let cgroup = scope::open_cgroup_dir(&options.cgroup)?;
     // Install handlers before attaching. SIGKILL relies on kernel FD closure.
     let stop = Arc::new(AtomicBool::new(false));
     let int = signal_hook::flag::register(signal_hook::consts::SIGINT, stop.clone())?;
     let term = signal_hook::flag::register(signal_hook::consts::SIGTERM, stop.clone())?;
     let result = match options.mode {
-        Mode::Counter => observe(options, &stop),
-        Mode::Connect => crate::events::run(options, &stop),
+        Mode::Counter => observe(options, &stop, cgroup),
+        Mode::Connect => crate::events::run(options, &stop, cgroup),
     };
     signal_hook::low_level::unregister(int);
     signal_hook::low_level::unregister(term);
     result
 }
-fn observe(options: Options, stop: &AtomicBool) -> Result<(), Box<dyn std::error::Error>> {
+fn observe(
+    options: Options,
+    stop: &AtomicBool,
+    cgroup: File,
+) -> Result<(), Box<dyn std::error::Error>> {
     let instance = File::create("/run/veil-warden-counter.lock")?;
     instance.try_lock()?;
-    let cgroup = File::open(SCOPE)?;
+    let cgroup_path = scope::cgroup_path(&options.cgroup);
     let mut bpf = Ebpf::load_file(&options.object)?;
     let program: &mut CgroupSkb = bpf
         .program_mut("count_egress")
@@ -74,7 +81,19 @@ fn observe(options: Options, stop: &AtomicBool) -> Result<(), Box<dyn std::error
     let counters: PerCpuArray<_, u64> =
         PerCpuArray::try_from(bpf.take_map("COUNTERS").ok_or("COUNTERS missing")?)?;
     let mut stdout = io::stdout().lock();
-    writeln!(stdout, "attached scope={SCOPE} mode=observe link=fd")?;
+    writeln!(
+        stdout,
+        "{}",
+        crate::output::format_attached(
+            options.log_format,
+            "counter",
+            &cgroup_path.display().to_string(),
+            1,
+            "egress_skb",
+            "observe",
+            options.allow_any_host,
+        )
+    )?;
     stdout.flush()?;
     let mut emitted = 0;
     let mut previous = 0;
@@ -83,8 +102,13 @@ fn observe(options: Options, stop: &AtomicBool) -> Result<(), Box<dyn std::error
         let total: u128 = values.iter().map(|v| u128::from(*v)).sum();
         writeln!(
             stdout,
-            "packets={total} delta={}",
-            total.saturating_sub(previous)
+            "{}",
+            crate::output::format_counter(
+                options.log_format,
+                &options.cgroup,
+                total,
+                total.saturating_sub(previous),
+            )
         )?;
         stdout.flush()?;
         previous = total;
@@ -102,6 +126,10 @@ fn observe(options: Options, stop: &AtomicBool) -> Result<(), Box<dyn std::error
         }
     }
     drop(link);
-    writeln!(stdout, "detached")?;
+    writeln!(
+        stdout,
+        "{}",
+        crate::output::format_detached(options.log_format, "counter")
+    )?;
     Ok(())
 }

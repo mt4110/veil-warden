@@ -5,6 +5,11 @@ pub enum Mode {
     Counter,
     Connect,
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogFormat {
+    Text,
+    Json,
+}
 #[derive(Debug)]
 pub struct Options {
     pub object: PathBuf,
@@ -12,6 +17,9 @@ pub struct Options {
     pub tui: bool,
     pub scan_argv: Option<crate::scan::Target>,
     pub initial_rule: Option<veil_warden_common::RuleKey>,
+    pub cgroup: String,
+    pub allow_any_host: bool,
+    pub log_format: LogFormat,
     pub mode: Mode,
     pub duration: Duration,
     pub reader_delay: Duration,
@@ -28,6 +36,9 @@ pub fn parse(
     let mut tui = false;
     let mut scan_argv = None;
     let mut initial_rule = None;
+    let mut cgroup = None;
+    let mut allow_any_host = false;
+    let mut log_format = None;
     let mut interval = 1000;
     let mut samples = 0;
     let mut mode = Mode::Counter;
@@ -42,6 +53,19 @@ pub fn parse(
                 )?)
             }
             "--enforce" => enforce = true,
+            "--allow-any-host" => allow_any_host = true,
+            "--log-format" if log_format.is_none() => {
+                log_format = Some(match args.next().ok_or("missing log format")?.as_str() {
+                    "text" => LogFormat::Text,
+                    "json" => LogFormat::Json,
+                    _ => return Err("log format must be text or json".into()),
+                });
+            }
+            "--cgroup" if cgroup.is_none() => {
+                let value = args.next().ok_or("missing cgroup path")?;
+                crate::scope::validate_scope(&value)?;
+                cgroup = Some(value);
+            }
             "--deny" if initial_rule.is_none() => {
                 let ip = args.next().ok_or("missing deny IP")?;
                 let port = args.next().ok_or("missing deny port")?;
@@ -55,7 +79,7 @@ pub fn parse(
             "--help" | "-h" => {
                 println!("Read-only preflight / 読み取り専用診断: veil-warden diagnose --help");
                 println!(
-                    "veil-warden --object PATH [--interval-ms 10..60000] [--samples N]\nStandalone --dry-run: in-memory TUI tutorial (no BPF, sockets, or real rules).\nDefault: egress SKB counter. Add connect for TCP connect attempts (not connection success).\nconnect: [--duration-ms 0..600000] [--reader-delay-ms 0..1000 diagnostic]\nDefault observe; connect [--tui] [--enforce] [--deny IP PORT].\nconnect: [--scan-argv PID:START_TICKS] one explicit test-process snapshot; warning only.\nRuntime: policy list | add IP PORT | remove IP PORT; fixed VM test slice."
+                    "veil-warden --object PATH [--cgroup /slice/app.service] [--allow-any-host] [--log-format text|json] [--interval-ms 10..60000] [--samples N]\nStandalone --dry-run: in-memory TUI tutorial (no BPF, sockets, or real rules).\nDefault: egress SKB counter. Add connect for TCP connect attempts (not connection success).\nconnect: [--duration-ms 0..600000] [--reader-delay-ms 0..1000 diagnostic]\nDefault observe; connect [--tui] [--enforce] [--deny IP PORT].\nconnect: [--scan-argv PID:START_TICKS] one explicit target-process snapshot; warning only.\nRuntime: policy [--allow-any-host] list | add IP PORT | remove IP PORT."
                 );
                 return Ok(None);
             }
@@ -82,11 +106,21 @@ pub fn parse(
     if initial_rule.is_some() && !enforce {
         return Err("--deny requires --enforce".into());
     }
+    if allow_any_host && cgroup.is_none() {
+        return Err("--allow-any-host requires an explicit --cgroup /slice/app.service".into());
+    }
+    let log_format = log_format.unwrap_or(LogFormat::Text);
+    if tui && log_format == LogFormat::Json {
+        return Err("--log-format json cannot be combined with --tui".into());
+    }
     Ok(Some(Options {
         enforce,
         tui,
         scan_argv,
         initial_rule,
+        cgroup: cgroup.unwrap_or_else(|| crate::scope::TEST_SCOPE.to_owned()),
+        allow_any_host,
+        log_format,
         mode,
         duration: Duration::from_millis(duration),
         reader_delay: Duration::from_millis(reader_delay),
@@ -159,6 +193,43 @@ mod tests {
             .unwrap();
         assert_eq!(v.samples, 3);
         assert_eq!(v.interval, Duration::from_millis(10));
+        assert_eq!(v.cgroup, crate::scope::TEST_SCOPE);
+        assert!(!v.allow_any_host);
         assert!(parse(args("--help")).unwrap().is_none());
+    }
+    #[test]
+    fn custom_cgroup_and_non_sandbox_opt_in() {
+        let v = parse(args(
+            "connect --object bpf --cgroup /system.slice/app.service --allow-any-host",
+        ))
+        .unwrap()
+        .unwrap();
+        assert_eq!(v.cgroup, "/system.slice/app.service");
+        assert!(v.allow_any_host);
+        for s in [
+            "connect --object bpf --allow-any-host",
+            "connect --object bpf --cgroup /system.slice",
+            "connect --object bpf --cgroup /system.slice/ssh.service",
+            "connect --object bpf --cgroup /system.slice/app.service --cgroup /system.slice/other.service",
+        ] {
+            assert!(parse(args(s)).is_err(), "{s}");
+        }
+    }
+    #[test]
+    fn log_format_defaults_to_text_and_rejects_tui_combo() {
+        let default = parse(args("connect --object bpf")).unwrap().unwrap();
+        assert_eq!(default.log_format, LogFormat::Text);
+        let json = parse(args("connect --object bpf --log-format json"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(json.log_format, LogFormat::Json);
+        for s in [
+            "connect --object bpf --log-format yaml",
+            "connect --object bpf --log-format json --log-format text",
+            "connect --object bpf --log-format json --tui",
+            "connect --object bpf --log-format",
+        ] {
+            assert!(parse(args(s)).is_err(), "{s}");
+        }
     }
 }
