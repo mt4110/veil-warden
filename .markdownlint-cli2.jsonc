@@ -5,5 +5,5 @@
     "MD060": false
   },
   "globs": ["**/*.md"],
-  "ignores": ["target/**", "artifacts/**", "result*/**"]
+  "ignores": ["target/**", "artifacts/**", "result*/**", "LICENSE.md"]
 }
