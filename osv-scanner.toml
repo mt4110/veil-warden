@@ -1,0 +1,43 @@
+# OSV-Scanner configuration.
+# Only advisories that cannot be resolved by updating dependencies belong here.
+# Every entry must include a concrete reason and an effectiveUntil review date.
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0543"
+effectiveUntil = 2027-03-31
+reason = "chrono 0.4.45 is marked unmaintained with no patched release; transitive dependency via veil-core 0.17.0."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0367"
+effectiveUntil = 2027-03-31
+reason = "zip 5.1.1 is transitive via veil-core 0.17.0 (archive feature unused by veil-warden); fix requires upstream veil-rs major bump to zip 9.x."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0368"
+effectiveUntil = 2027-03-31
+reason = "zip 5.1.1 is transitive via veil-core 0.17.0 (archive feature unused by veil-warden); fix requires upstream veil-rs major bump to zip 9.x."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0369"
+effectiveUntil = 2027-03-31
+reason = "zip 5.1.1 is transitive via veil-core 0.17.0 (archive feature unused by veil-warden); fix requires upstream veil-rs major bump to zip 9.x."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0429"
+effectiveUntil = 2027-03-31
+reason = "zip 5.1.1 is transitive via veil-core 0.17.0 (archive feature unused by veil-warden); fix requires upstream veil-rs major bump to zip 9.x."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0545"
+effectiveUntil = 2027-03-31
+reason = "zip 5.1.1 is transitive via veil-core 0.17.0 (archive feature unused by veil-warden); fix requires upstream veil-rs major bump to zip 9.x."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0547"
+effectiveUntil = 2027-03-31
+reason = "zip 5.1.1 is transitive via veil-core 0.17.0 (archive feature unused by veil-warden); fix requires upstream veil-rs major bump to zip 9.x."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0548"
+effectiveUntil = 2027-03-31
+reason = "zip 5.1.1 is transitive via veil-core 0.17.0 (archive feature unused by veil-warden); fix requires upstream veil-rs major bump to zip 9.x."
