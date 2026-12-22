@@ -18,7 +18,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use tokio::{io::unix::AsyncFd, sync::mpsc};
+use tokio::sync::mpsc;
 use veil_warden_common::{ENFORCE, STAT_ATTEMPTS, STAT_DENIED, STAT_EMITTED, STAT_RING_DROPPED};
 type Error = Box<dyn std::error::Error>;
 type StatsMap = PerCpuArray<MapData, u64>;
@@ -129,8 +129,7 @@ async fn observe(
     let mut bpf = Ebpf::load_file(&options.object)?;
     // All maps and both programs must succeed before reporting ready.
     let stats_map = StatsMap::try_from(bpf.take_map("STATS").ok_or("STATS missing")?)?;
-    let ring = RingBuf::try_from(bpf.take_map("EVENTS").ok_or("EVENTS missing")?)?;
-    let mut ring = AsyncFd::new(ring)?;
+    let mut ring = RingBuf::try_from(bpf.take_map("EVENTS").ok_or("EVENTS missing")?)?;
     let mut mode = Array::<_, u32>::try_from(bpf.take_map("MODE").ok_or("MODE missing")?)?;
     let rules = HashMap::try_from(
         bpf.take_map("DENY_DESTINATIONS")
@@ -176,12 +175,14 @@ async fn observe(
         while !stop.load(Ordering::Relaxed) && (options.duration.is_zero() || start.elapsed()<options.duration) {
             tokio::select! {
                 accepted=policy.listener.accept()=>{let (stream,_)=accepted?;policy.serve(stream).await?;},
-                ready=ring.readable_mut() => {
-                    let mut guard=ready?;
-                    if !options.reader_delay.is_zero() { tokio::time::sleep(options.reader_delay).await; }
-                    if drain(guard.get_inner_mut(),&tx,&mut stats)? { guard.clear_ready(); }
-                },
                 _=tick.tick() => {
+                    if !options.reader_delay.is_zero() { tokio::time::sleep(options.reader_delay).await; }
+                    // Drain bounded batches without AsyncFd::new (deprecated for I/O safety in tokio 1.53.3).
+                    for _ in 0..4 {
+                        if drain(&mut ring, &tx, &mut stats)? {
+                            break;
+                        }
+                    }
                     if let (Some(ui),Some(commands))=(ui,commands.as_mut()) {
                         if commands.is_closed(){return Err::<Snapshot,Error>("TUI input stopped".into());}
                         if let Ok(command)=commands.try_recv() {
@@ -215,7 +216,7 @@ async fn observe(
     let result = match result {
         Ok(mut stats) => {
             async {
-                while !drain(ring.get_mut(), &tx, &mut stats)? {
+                while !drain(&mut ring, &tx, &mut stats)? {
                     tokio::task::yield_now().await;
                 }
                 let final_stats = snapshot(&stats_map, stats)?;
