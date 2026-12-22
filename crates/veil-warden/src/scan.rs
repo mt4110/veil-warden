@@ -146,14 +146,8 @@ fn start_ticks(bytes: &[u8]) -> Result<u64, Status> {
         .parse()
         .map_err(|_| Status::Incomplete)
 }
-fn in_scope(bytes: &[u8]) -> bool {
-    let Ok(text) = std::str::from_utf8(bytes) else {
-        return false;
-    };
-    text.lines().any(|s| {
-        s.strip_prefix("0::/warden.slice/warden-test.slice")
-            .is_some_and(|tail| tail.is_empty() || tail.starts_with('/'))
-    })
+fn in_scope(bytes: &[u8], scope: &str) -> bool {
+    crate::scope::matches_cgroup_membership(bytes, scope)
 }
 fn evaluate(bytes: &[u8]) -> Summary {
     if bytes.len() > MAX_BYTES {
@@ -186,13 +180,12 @@ fn evaluate(bytes: &[u8]) -> Summary {
     summary
 }
 #[cfg(target_os = "linux")]
-fn read_target(target: Target) -> Summary {
+fn read_target(target: Target, scope: &str, allow_any_host: bool) -> Summary {
     use std::{fs::File, os::fd::AsRawFd};
     let result = (|| {
-        if std::fs::read_to_string("/etc/hostname")
-            .map_err(|_| Status::Unavailable)?
-            .trim()
-            != "veil-warden-sandbox"
+        let hostname = std::fs::read_to_string("/etc/hostname").ok();
+        if !crate::scope::host_allowed(hostname.as_deref(), allow_any_host)
+            || crate::scope::validate_scope(scope).is_err()
         {
             return Err(Status::OutOfScope);
         }
@@ -219,7 +212,7 @@ fn read_target(target: Target) -> Summary {
             if start_ticks(&read("stat", 4096)?)? != target.start_ticks {
                 return Err(Status::IdentityChanged);
             }
-            if !in_scope(&read("cgroup", 4096)?) {
+            if !in_scope(&read("cgroup", 4096)?, scope) {
                 return Err(Status::OutOfScope);
             }
             Ok(())
@@ -260,10 +253,10 @@ fn limits() -> io::Result<()> {
 }
 
 #[cfg(target_os = "linux")]
-pub fn child(target: Target) -> io::Result<()> {
+pub fn child(target: Target, scope: &str, allow_any_host: bool) -> io::Result<()> {
     use std::io::Write;
     let summary = match limits() {
-        Ok(()) => read_target(target),
+        Ok(()) => read_target(target, scope, allow_any_host),
         Err(_) => Summary::state(Status::Failed),
     };
     let mut stdout = io::stdout().lock();
@@ -296,13 +289,19 @@ fn decode(text: &str) -> Option<Summary> {
     Some(Summary { status, counts })
 }
 #[cfg(target_os = "linux")]
-pub fn run(target: Target) -> Summary {
+pub fn run(target: Target, scope: &str, allow_any_host: bool) -> Summary {
     use std::process::{Command, Stdio};
     let result = (|| -> Result<Summary, Status> {
         let executable = std::env::current_exe().map_err(|_| Status::Failed)?;
-        let mut child = Command::new(executable)
+        let mut command = Command::new(executable);
+        command
             .arg("__scan-argv")
             .arg(format!("{}:{}", target.pid, target.start_ticks))
+            .arg(scope);
+        if allow_any_host {
+            command.arg("--allow-any-host");
+        }
+        let mut child = command
             .env_clear()
             .current_dir("/")
             .stdin(Stdio::null())
@@ -461,9 +460,20 @@ mod tests {
         let stat = format!("123 (a ) tricky) S {} 456 0", "0 ".repeat(18));
         assert_eq!(start_ticks(stat.as_bytes()), Ok(456));
         assert!(in_scope(
-            b"0::/warden.slice/warden-test.slice/test.service\n"
+            b"0::/warden.slice/warden-test.slice/test.service\n",
+            crate::scope::TEST_SCOPE
         ));
-        assert!(!in_scope(b"0::/warden.slice/warden-test.slice-evil/x\n"));
-        assert!(!in_scope(b"0::/system.slice/sshd.service\n"));
+        assert!(!in_scope(
+            b"0::/warden.slice/warden-test.slice-evil/x\n",
+            crate::scope::TEST_SCOPE
+        ));
+        assert!(!in_scope(
+            b"0::/system.slice/sshd.service\n",
+            crate::scope::TEST_SCOPE
+        ));
+        assert!(in_scope(
+            b"0::/system.slice/app.service/sub\n",
+            "/system.slice/app.service"
+        ));
     }
 }

@@ -18,6 +18,8 @@ mod policy;
 mod process;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code, unused_imports))]
 mod scan;
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+mod scope;
 mod service_identity;
 mod terminal_session;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -44,10 +46,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if args.first().is_some_and(|s| s == "__scan-argv") {
         #[cfg(target_os = "linux")]
         {
-            if args.len() != 2 {
-                return Err("invalid scan worker request".into());
-            }
-            return Ok(scan::child(scan::Target::parse(&args[1])?)?);
+            let (target, cgroup, allow_any_host) = match args.as_slice() {
+                [_, target] => (
+                    scan::Target::parse(target)?,
+                    scope::TEST_SCOPE.to_owned(),
+                    false,
+                ),
+                [_, target, cgroup] => {
+                    scope::validate_scope(cgroup)?;
+                    (scan::Target::parse(target)?, cgroup.clone(), false)
+                }
+                [_, target, cgroup, flag] if flag == "--allow-any-host" => {
+                    scope::validate_scope(cgroup)?;
+                    (scan::Target::parse(target)?, cgroup.clone(), true)
+                }
+                _ => return Err("invalid scan worker request".into()),
+            };
+            return Ok(scan::child(target, &cgroup, allow_any_host)?);
         }
         #[cfg(not(target_os = "linux"))]
         return Err("argv scan requires the dedicated Linux VM".into());
@@ -76,6 +91,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             tui,
             scan_argv,
             initial_rule,
+            cgroup,
+            allow_any_host,
         } = options;
         let _ = (
             object,
@@ -88,6 +105,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             tui,
             scan_argv,
             initial_rule,
+            cgroup,
+            allow_any_host,
         );
         Err("eBPF loading requires the dedicated Linux VM".into())
     }

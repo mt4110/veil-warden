@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 use crate::cli::{Mode, Options};
+use crate::scope::{self, CGROUP_ROOT};
 use aya::{
     Ebpf,
     maps::PerCpuArray,
@@ -15,12 +16,16 @@ use std::{
     time::Instant,
 };
 use veil_warden_common::COUNTER_INDEX;
-const SCOPE: &str = "/sys/fs/cgroup/warden.slice/warden-test.slice";
 
 pub fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
-    if fs::read_to_string("/etc/hostname")?.trim() != "veil-warden-sandbox" {
-        return Err("loader is restricted to the dedicated veil-warden-sandbox VM".into());
+    let hostname = fs::read_to_string("/etc/hostname").ok();
+    if !scope::host_allowed(hostname.as_deref(), options.allow_any_host) {
+        return Err(
+            "loader is restricted to veil-warden-sandbox unless --allow-any-host and --cgroup are set"
+                .into(),
+        );
     }
+    scope::validate_scope(&options.cgroup)?;
     let release = fs::read_to_string("/proc/sys/kernel/osrelease")?;
     let mut parts = release.trim().split('.');
     let version = (
@@ -36,8 +41,11 @@ pub fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
     {
         return Err("counter requires Linux >=5.7; connect RingBuf requires >=5.8".into());
     }
-    if fs::canonicalize(SCOPE)? != std::path::Path::new(SCOPE) {
-        return Err("test cgroup must not be a symlink".into());
+    let cgroup_path = scope::cgroup_path(&options.cgroup);
+    if !scope::non_symlink_directory(std::path::Path::new(CGROUP_ROOT), &options.cgroup)
+        || fs::canonicalize(&cgroup_path)? != cgroup_path
+    {
+        return Err("target cgroup must be an existing non-symlink directory".into());
     }
     // Install handlers before attaching. SIGKILL relies on kernel FD closure.
     let stop = Arc::new(AtomicBool::new(false));
@@ -54,7 +62,8 @@ pub fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
 fn observe(options: Options, stop: &AtomicBool) -> Result<(), Box<dyn std::error::Error>> {
     let instance = File::create("/run/veil-warden-counter.lock")?;
     instance.try_lock()?;
-    let cgroup = File::open(SCOPE)?;
+    let cgroup_path = scope::cgroup_path(&options.cgroup);
+    let cgroup = File::open(&cgroup_path)?;
     let mut bpf = Ebpf::load_file(&options.object)?;
     let program: &mut CgroupSkb = bpf
         .program_mut("count_egress")
@@ -74,7 +83,11 @@ fn observe(options: Options, stop: &AtomicBool) -> Result<(), Box<dyn std::error
     let counters: PerCpuArray<_, u64> =
         PerCpuArray::try_from(bpf.take_map("COUNTERS").ok_or("COUNTERS missing")?)?;
     let mut stdout = io::stdout().lock();
-    writeln!(stdout, "attached scope={SCOPE} mode=observe link=fd")?;
+    writeln!(
+        stdout,
+        "attached scope={} mode=observe link=fd",
+        cgroup_path.display()
+    )?;
     stdout.flush()?;
     let mut emitted = 0;
     let mut previous = 0;

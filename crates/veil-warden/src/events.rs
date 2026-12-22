@@ -25,7 +25,8 @@ type StatsMap = PerCpuArray<MapData, u64>;
 
 pub fn run(options: Options, stop: &Arc<AtomicBool>) -> Result<(), Error> {
     let (mut ui, mut commands) = if options.tui {
-        let (ui, commands) = crate::tui::runtime::Ui::start(options.enforce, stop.clone())?;
+        let (ui, commands) =
+            crate::tui::runtime::Ui::start(options.enforce, options.cgroup.clone(), stop.clone())?;
         (Some(ui), Some(commands))
     } else {
         (None, None)
@@ -112,9 +113,9 @@ async fn observe(
 ) -> Result<(), Error> {
     let instance = File::create("/run/veil-warden-connect.lock")?;
     instance.try_lock()?;
-    let cgroup = File::open("/sys/fs/cgroup/warden.slice/warden-test.slice")?;
+    let cgroup = File::open(crate::scope::cgroup_path(&options.cgroup))?;
     if let Some(target) = options.scan_argv {
-        let summary = crate::scan::run(target);
+        let summary = crate::scan::run(target, &options.cgroup, options.allow_any_host);
         if let Some(ui) = ui {
             ui.state(|s| s.scan = Some(summary))?;
         } else {
@@ -155,7 +156,7 @@ async fn observe(
     };
     let result = async {
         if let Some(ui)=ui {let rules=policy.rules()?;ui.state(|s|{s.ready=true;s.rules=rules;})?;} else {
-        writeln!(io::stdout(),"attached mode=connect scope=/warden.slice/warden-test.slice links=2 observation=attempt_only policy_mode={}",if options.enforce {"enforce"}else{"observe"})?;
+        writeln!(io::stdout(),"attached mode=connect scope={} links=2 observation=attempt_only policy_mode={}",options.cgroup,if options.enforce {"enforce"}else{"observe"})?;
         io::stdout().flush()?; }
         let start=Instant::now(); let mut last_stats=start;
         let mut tick=tokio::time::interval(Duration::from_millis(20));

@@ -31,6 +31,21 @@ pub fn destination(k: &RuleKey) -> String {
         )
     }
 }
+pub fn parse_client_args(args: &[String]) -> Result<(bool, &[String]), Box<dyn std::error::Error>> {
+    let (allow_any_host, rest) = if args.first().is_some_and(|a| a == "--allow-any-host") {
+        (true, &args[1..])
+    } else {
+        (false, args)
+    };
+    match rest {
+        [op] if op == "list" => {}
+        [op, ip, port] if op == "add" || op == "remove" => {
+            key(ip, port)?;
+        }
+        _ => return Err("policy [--allow-any-host] list | add IP PORT | remove IP PORT".into()),
+    }
+    Ok((allow_any_host, rest))
+}
 #[cfg(target_os = "linux")]
 pub mod control {
     use super::*;
@@ -183,15 +198,12 @@ pub mod control {
         }
     }
     pub fn client(args: &[String]) -> Result<(), Error> {
-        if std::fs::read_to_string("/etc/hostname")?.trim() != "veil-warden-sandbox" {
-            return Err("policy control requires dedicated VM".into());
-        }
-        match args {
-            [op] if op == "list" => {}
-            [op, ip, port] if op == "add" || op == "remove" => {
-                key(ip, port)?;
-            }
-            _ => return Err("policy list | add IP PORT | remove IP PORT".into()),
+        let (allow_any_host, command) = parse_client_args(args)?;
+        let hostname = std::fs::read_to_string("/etc/hostname").ok();
+        if !crate::scope::host_allowed(hostname.as_deref(), allow_any_host) {
+            return Err(
+                "policy control requires veil-warden-sandbox unless --allow-any-host is set".into(),
+            );
         }
         let stream = UnixStream::connect_addr(&SocketAddr::from_abstract_name(SOCKET)?)?;
         stream.set_nonblocking(true)?;
@@ -205,7 +217,7 @@ pub mod control {
                 return Err::<String, Error>("policy server must be root".into());
             }
             tokio::time::timeout(Duration::from_secs(3), async {
-                stream.write_all(args.join(" ").as_bytes()).await?;
+                stream.write_all(command.join(" ").as_bytes()).await?;
                 stream.shutdown().await?;
                 let mut reply = String::new();
                 stream.take(4097).read_to_string(&mut reply).await?;
@@ -242,5 +254,23 @@ mod tests {
         );
         assert_ne!(key("::1", "443").unwrap(), key("127.0.0.1", "443").unwrap());
         assert_eq!(destination(&key("::1", "443").unwrap()), "[::1]:443");
+    }
+    #[test]
+    fn client_args_keep_sandbox_default_and_support_opt_in() {
+        let args = |s: &str| s.split_whitespace().map(str::to_owned).collect::<Vec<_>>();
+        let list_args = args("list");
+        let (allow, cmd) = parse_client_args(&list_args).unwrap();
+        assert!(!allow && cmd == ["list"]);
+        let add_args = args("--allow-any-host add 127.0.0.1 8080");
+        let (allow, cmd) = parse_client_args(&add_args).unwrap();
+        assert!(allow && cmd == ["add", "127.0.0.1", "8080"]);
+        for bad in [
+            "",
+            "--allow-any-host",
+            "--allow-any-host add 127.0.0.1 0",
+            "add --allow-any-host 127.0.0.1 8080",
+        ] {
+            assert!(parse_client_args(&args(bad)).is_err(), "{bad}");
+        }
     }
 }

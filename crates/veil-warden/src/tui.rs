@@ -38,6 +38,7 @@ enum Focus {
 pub struct State {
     dry_run: bool,
     enforce: bool,
+    scope: String,
     backend: BackendState,
     events: VecDeque<EventRow>,
     event_index: usize,
@@ -50,9 +51,13 @@ pub struct State {
 }
 impl State {
     pub fn new(enforce: bool) -> Self {
+        Self::new_with_scope(enforce, crate::scope::TEST_SCOPE.to_owned())
+    }
+    pub fn new_with_scope(enforce: bool, scope: String) -> Self {
         Self {
             dry_run: false,
             enforce,
+            scope,
             backend: BackendState::default(),
             events: VecDeque::new(),
             event_index: 0,
@@ -209,7 +214,15 @@ pub fn draw(frame: &mut Frame, state: &State, ui_dropped: u64) {
     let area = frame.area();
     if area.width < 60 || area.height < if area.width >= 100 { 16 } else { 20 } {
         frame.render_widget(
-            Paragraph::new(if state.dry_run { "DRY-RUN / 模擬データ（実通信・実拒否なし）\n端末を60列×20行以上に広げてください。\nq / Ctrl+C: 終了" } else { "端末を60列×20行以上に広げてください。\n/warden.slice/warden-test.slice\nq / Ctrl+C: 終了" }),
+            Paragraph::new(if state.dry_run {
+                "DRY-RUN / 模擬データ（実通信・実拒否なし）\n端末を60列×20行以上に広げてください。\nq / Ctrl+C: 終了"
+                    .to_owned()
+            } else {
+                format!(
+                    "端末を60列×20行以上に広げてください。\n{}\nq / Ctrl+C: 終了",
+                    state.scope
+                )
+            }),
             area,
         );
         return;
@@ -241,9 +254,9 @@ pub fn draw(frame: &mut Frame, state: &State, ui_dropped: u64) {
         .map(|s| format!("\n{s}"))
         .unwrap_or_default();
     let scope = if state.dry_run {
-        "架空のLinuxサービス | n: 選択した宛先へ再試行（模擬）"
+        "架空のLinuxサービス | n: 選択した宛先へ再試行（模擬）".to_owned()
     } else {
-        "対象: /warden.slice/warden-test.slice | 新規TCP接続 | 既存接続は継続"
+        format!("対象: {} | 新規TCP接続 | 既存接続は継続", state.scope)
     };
     frame.render_widget(
         Paragraph::new(format!("veil-warden  {mode}  {loading}\n{scope}{scan}"))
@@ -407,6 +420,7 @@ pub mod runtime {
     impl Ui {
         pub fn start(
             enforce: bool,
+            scope: String,
             stop: Arc<AtomicBool>,
         ) -> io::Result<(Self, tokio::sync::mpsc::Receiver<Command>)> {
             let shared = Arc::new(Mutex::new(BackendState::default()));
@@ -434,7 +448,7 @@ pub mod runtime {
                             return Err(e);
                         }
                     };
-                    let mut state = State::new(enforce);
+                    let mut state = State::new_with_scope(enforce, scope);
                     if let Err(e) = terminal.draw(|f| draw(f, &state, 0)) {
                         let _ = ready.send(Err(e.to_string()));
                         return Err(e);
