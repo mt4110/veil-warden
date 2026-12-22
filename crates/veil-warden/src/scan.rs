@@ -49,7 +49,7 @@ pub enum Status {
     Timeout,
 }
 impl Status {
-    fn code(self) -> &'static str {
+    pub fn code(self) -> &'static str {
         match self {
             Self::Evaluated => "evaluated",
             Self::Unavailable => "unavailable",
@@ -95,6 +95,15 @@ impl Summary {
     pub fn total(self) -> u32 {
         self.counts.iter().sum()
     }
+    pub fn warning(self) -> &'static str {
+        if self.status != Status::Evaluated {
+            "unevaluated"
+        } else if self.total() > 0 {
+            "possible_secret"
+        } else {
+            "no_match"
+        }
+    }
 }
 impl fmt::Display for Summary {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -110,13 +119,7 @@ impl fmt::Display for Summary {
         write!(
             f,
             " warning={} transmission=unknown auto_deny=false",
-            if self.status != Status::Evaluated {
-                "unevaluated"
-            } else if self.total() > 0 {
-                "possible_secret"
-            } else {
-                "no_match"
-            }
+            self.warning()
         )
     }
 }

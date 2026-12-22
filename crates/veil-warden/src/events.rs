@@ -121,9 +121,8 @@ async fn observe(
         } else {
             writeln!(
                 io::stdout(),
-                "scan pid={} start_ticks={} {summary}",
-                target.pid,
-                target.start_ticks
+                "{}",
+                output::format_scan(options.log_format, target, summary)
             )?;
         }
     }
@@ -150,13 +149,26 @@ async fn observe(
             .name("connect-names".into())
             .spawn(move || crate::tui::runtime::worker(rx, rows, dropped))?
     } else {
+        let log_format = options.log_format;
         std::thread::Builder::new()
             .name("connect-output".into())
-            .spawn(move || output::worker(rx))?
+            .spawn(move || output::worker(rx, log_format))?
     };
     let result = async {
         if let Some(ui)=ui {let rules=policy.rules()?;ui.state(|s|{s.ready=true;s.rules=rules;})?;} else {
-        writeln!(io::stdout(),"attached mode=connect scope={} links=2 observation=attempt_only policy_mode={}",options.cgroup,if options.enforce {"enforce"}else{"observe"})?;
+        writeln!(
+            io::stdout(),
+            "{}",
+            output::format_attached(
+                options.log_format,
+                "connect",
+                &options.cgroup,
+                2,
+                "attempt_only",
+                if options.enforce { "enforce" } else { "observe" },
+                options.allow_any_host,
+            )
+        )?;
         io::stdout().flush()?; }
         let start=Instant::now(); let mut last_stats=start;
         let mut tick=tokio::time::interval(Duration::from_millis(20));
@@ -224,7 +236,11 @@ async fn observe(
     result?;
     output_result?;
     if ui.is_none() {
-        writeln!(io::stdout(), "detached mode=connect")?;
+        writeln!(
+            io::stdout(),
+            "{}",
+            output::format_detached(options.log_format, "connect")
+        )?;
     }
     Ok(())
 }

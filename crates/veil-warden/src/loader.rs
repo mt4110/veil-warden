@@ -85,8 +85,16 @@ fn observe(options: Options, stop: &AtomicBool) -> Result<(), Box<dyn std::error
     let mut stdout = io::stdout().lock();
     writeln!(
         stdout,
-        "attached scope={} mode=observe link=fd",
-        cgroup_path.display()
+        "{}",
+        crate::output::format_attached(
+            options.log_format,
+            "counter",
+            &cgroup_path.display().to_string(),
+            1,
+            "egress_skb",
+            "observe",
+            options.allow_any_host,
+        )
     )?;
     stdout.flush()?;
     let mut emitted = 0;
@@ -96,8 +104,13 @@ fn observe(options: Options, stop: &AtomicBool) -> Result<(), Box<dyn std::error
         let total: u128 = values.iter().map(|v| u128::from(*v)).sum();
         writeln!(
             stdout,
-            "packets={total} delta={}",
-            total.saturating_sub(previous)
+            "{}",
+            crate::output::format_counter(
+                options.log_format,
+                &options.cgroup,
+                total,
+                total.saturating_sub(previous),
+            )
         )?;
         stdout.flush()?;
         previous = total;
@@ -115,6 +128,10 @@ fn observe(options: Options, stop: &AtomicBool) -> Result<(), Box<dyn std::error
         }
     }
     drop(link);
-    writeln!(stdout, "detached")?;
+    writeln!(
+        stdout,
+        "{}",
+        crate::output::format_detached(options.log_format, "counter")
+    )?;
     Ok(())
 }

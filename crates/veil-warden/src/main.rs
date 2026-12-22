@@ -93,6 +93,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             initial_rule,
             cgroup,
             allow_any_host,
+            log_format,
         } = options;
         let _ = (
             object,
@@ -107,6 +108,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             initial_rule,
             cgroup,
             allow_any_host,
+            log_format,
         );
         Err("eBPF loading requires the dedicated Linux VM".into())
     }

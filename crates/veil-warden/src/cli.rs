@@ -5,6 +5,11 @@ pub enum Mode {
     Counter,
     Connect,
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogFormat {
+    Text,
+    Json,
+}
 #[derive(Debug)]
 pub struct Options {
     pub object: PathBuf,
@@ -14,6 +19,7 @@ pub struct Options {
     pub initial_rule: Option<veil_warden_common::RuleKey>,
     pub cgroup: String,
     pub allow_any_host: bool,
+    pub log_format: LogFormat,
     pub mode: Mode,
     pub duration: Duration,
     pub reader_delay: Duration,
@@ -32,6 +38,7 @@ pub fn parse(
     let mut initial_rule = None;
     let mut cgroup = None;
     let mut allow_any_host = false;
+    let mut log_format = None;
     let mut interval = 1000;
     let mut samples = 0;
     let mut mode = Mode::Counter;
@@ -47,6 +54,13 @@ pub fn parse(
             }
             "--enforce" => enforce = true,
             "--allow-any-host" => allow_any_host = true,
+            "--log-format" if log_format.is_none() => {
+                log_format = Some(match args.next().ok_or("missing log format")?.as_str() {
+                    "text" => LogFormat::Text,
+                    "json" => LogFormat::Json,
+                    _ => return Err("log format must be text or json".into()),
+                });
+            }
             "--cgroup" if cgroup.is_none() => {
                 let value = args.next().ok_or("missing cgroup path")?;
                 crate::scope::validate_scope(&value)?;
@@ -65,7 +79,7 @@ pub fn parse(
             "--help" | "-h" => {
                 println!("Read-only preflight / 読み取り専用診断: veil-warden diagnose --help");
                 println!(
-                    "veil-warden --object PATH [--cgroup /slice/app.service] [--allow-any-host] [--interval-ms 10..60000] [--samples N]\nStandalone --dry-run: in-memory TUI tutorial (no BPF, sockets, or real rules).\nDefault: egress SKB counter. Add connect for TCP connect attempts (not connection success).\nconnect: [--duration-ms 0..600000] [--reader-delay-ms 0..1000 diagnostic]\nDefault observe; connect [--tui] [--enforce] [--deny IP PORT].\nconnect: [--scan-argv PID:START_TICKS] one explicit target-process snapshot; warning only.\nRuntime: policy [--allow-any-host] list | add IP PORT | remove IP PORT."
+                    "veil-warden --object PATH [--cgroup /slice/app.service] [--allow-any-host] [--log-format text|json] [--interval-ms 10..60000] [--samples N]\nStandalone --dry-run: in-memory TUI tutorial (no BPF, sockets, or real rules).\nDefault: egress SKB counter. Add connect for TCP connect attempts (not connection success).\nconnect: [--duration-ms 0..600000] [--reader-delay-ms 0..1000 diagnostic]\nDefault observe; connect [--tui] [--enforce] [--deny IP PORT].\nconnect: [--scan-argv PID:START_TICKS] one explicit target-process snapshot; warning only.\nRuntime: policy [--allow-any-host] list | add IP PORT | remove IP PORT."
                 );
                 return Ok(None);
             }
@@ -95,6 +109,10 @@ pub fn parse(
     if allow_any_host && cgroup.is_none() {
         return Err("--allow-any-host requires an explicit --cgroup /slice/app.service".into());
     }
+    let log_format = log_format.unwrap_or(LogFormat::Text);
+    if tui && log_format == LogFormat::Json {
+        return Err("--log-format json cannot be combined with --tui".into());
+    }
     Ok(Some(Options {
         enforce,
         tui,
@@ -102,6 +120,7 @@ pub fn parse(
         initial_rule,
         cgroup: cgroup.unwrap_or_else(|| crate::scope::TEST_SCOPE.to_owned()),
         allow_any_host,
+        log_format,
         mode,
         duration: Duration::from_millis(duration),
         reader_delay: Duration::from_millis(reader_delay),
@@ -192,6 +211,23 @@ mod tests {
             "connect --object bpf --cgroup /system.slice",
             "connect --object bpf --cgroup /system.slice/ssh.service",
             "connect --object bpf --cgroup /system.slice/app.service --cgroup /system.slice/other.service",
+        ] {
+            assert!(parse(args(s)).is_err(), "{s}");
+        }
+    }
+    #[test]
+    fn log_format_defaults_to_text_and_rejects_tui_combo() {
+        let default = parse(args("connect --object bpf")).unwrap().unwrap();
+        assert_eq!(default.log_format, LogFormat::Text);
+        let json = parse(args("connect --object bpf --log-format json"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(json.log_format, LogFormat::Json);
+        for s in [
+            "connect --object bpf --log-format yaml",
+            "connect --object bpf --log-format json --log-format text",
+            "connect --object bpf --log-format json --tui",
+            "connect --object bpf --log-format",
         ] {
             assert!(parse(args(s)).is_err(), "{s}");
         }
