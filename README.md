@@ -184,6 +184,60 @@ sudo bpftool -j link show
 
 接続先は `127.0.0.1` と `::1` の試験用ポートです。両方で観測・拒否・ルール解除・再拒否・フック解除後の疎通を試し、errno、受信数とイベントを出力します。試験プロセスが保持するリンクはファイル記述子で管理します。前後のリンク一覧を比較し、試験用のリンクが残っていないことを確認してください。
 
+## 自宅・オンデマンド Linux での実行と実測記録
+
+クラウド・共有環境では特権（`CAP_BPF` / `CAP_NET_ADMIN` 等）やホスト cgroup 操作が制限されるため、自宅サーバーやオンデマンドの隔離 Linux 環境での利用を前提とします。既定の動作は引き続き専用 VM（`veil-warden-sandbox` + `/warden.slice/warden-test.slice`）に制限されており、一般 Linux では対象サービスと明示フラグを指定します。
+
+```sh
+# 1. 読み取り専用の事前確認（BPFロード・変更なし）
+veil-warden diagnose --cgroup /system.slice/app.service --lang ja
+
+# 2. 明示 opt-in で監視・拒否（JSON Lines 出力）
+sudo veil-warden connect \
+  --object /path/to/veil-warden-ebpf \
+  --cgroup /system.slice/app.service \
+  --allow-any-host \
+  --log-format json \
+  --enforce --deny 127.0.0.1 19999
+
+# 3. 稼働中のルール操作（別ターミナル・root）
+sudo veil-warden policy --allow-any-host list
+sudo veil-warden policy --allow-any-host add ::1 19999
+sudo veil-warden policy --allow-any-host remove 127.0.0.1 19999
+```
+
+`--allow-any-host` 単独指定、root cgroup、親 slice、`ssh.service` / `sshd.service` / `init.scope` / `veil-warden*`、symlink は拒否します。`--log-format json` は `--tui` と併用できず、`u128` 統計カウンタは精度欠損を避けるため JSON 文字列で出力します。停止時はリンクを解放し、拒否ルールは残りません（fail-open）。
+
+### 実測記録（隔離 Linux aarch64 コンテナ、`cd1f0aa`）
+
+- 環境: `nixos/nix:2.33.1` on Colima `default`（Ubuntu 24.04.3 LTS / `aarch64` / kernel `6.8.0-90-generic` / cgroup v2、`--privileged --cgroupns=private --network=none`）
+- ビルド・単体検証: `nix build 'path:/src#veil-warden'` 成功（CLI + `bpfel-unknown-none` v3 + パッケージ整合性検証）、Linux 単体テスト `34 passed; 0 failed; 2 ignored`
+- 事前診断・ガード: `diagnose --cgroup /veil-test.slice/app.service` 終了 `1`（`loader_scope=blocked`、`bpf_loaded=false`）、`--allow-any-host` なしの `connect` と `policy list` はともに終了 `1` で拒否
+- 10 段階 E2E（純 Rust loopback server/client + 合成 `--scan-argv` トークン）:
+  - M5 `--scan-argv`: `status="evaluated"`, `count=1`, `rules={"creds.github.pat.ghp":1}`, `warning="possible_secret"`, 合成トークン本文の非露出を確認
+  - IPv4 初期拒否 `127.0.0.1:19999`: `errno=1 (PermissionDenied)`、受信 `0`、JSON `decision="deny"`, `policy_id=1`
+  - 未登録宛先 `127.0.0.1:19998`: 成功、受信 `1`、JSON `decision="allow"`, `policy_id=0`
+  - 対象外 cgroup `127.0.0.1:19999`: 成功、受信 `1`（対象 cgroup 外には非干渉）
+  - 実行時ルール追加 IPv6 `[::1]:19999`: `errno=1 (PermissionDenied)`、受信 `0`、JSON `family=6`, `decision="deny"`, `policy_id=2`
+  - 実行時ルール解除 `127.0.0.1:19999`: 再試行成功、受信 `1`、JSON `decision="allow"`, `policy_id=0`
+  - `SIGTERM` 終了: 終了 `0`、`stats`（`final=true`, `attempted="4"`, `denied="2"`, `emitted="4"`, `ring_dropped="0"`, `decoded=4`, `decode_errors=0`, `queue_dropped=0`, `displayed=4`）、`detached` を出力
+  - 終了後の復帰（IPv6 `[::1]:19999`）: 成功、受信 `1`（fail-open）
+  - 標準エラー出力: 空
+
+```json
+{"schema_version":"veil-warden-events-v1","event_type":"scan","pid":111,"start_ticks":34870,"status":"evaluated","count":1,"rules":{"creds.github.pat.ghp":1},"warning":"possible_secret","transmission":"unknown","auto_deny":false}
+{"schema_version":"veil-warden-events-v1","event_type":"attached","mode":"connect","scope":"/veil-test.slice/app.service","links":2,"observation":"attempt_only","policy_mode":"enforce","allow_any_host":true}
+{"schema_version":"veil-warden-events-v1","event_type":"attempt","family":4,"tgid":21158,"tid":21158,"cgroup_id":6360,"timestamp_ns":349018840876,"destination":"127.0.0.1:19999","protocol":"tcp","decision":"deny","policy_id":1,"connection_result":"unknown","comm":"unknown","comm_status":"unavailable"}
+{"schema_version":"veil-warden-events-v1","event_type":"stats","final":true,"attempted":"4","denied":"2","emitted":"4","ring_dropped":"0","decoded":4,"decode_errors":0,"queue_dropped":0,"displayed":4,"queue_capacity":128,"ring_bytes":16384}
+{"schema_version":"veil-warden-events-v1","event_type":"detached","mode":"connect"}
+```
+
+- 観察された制約・未検証事項:
+  - 短命プロセスでは非同期出力スレッドが `/proc/<tgid>/comm` を読む前に終了するため、`comm="unknown"`, `comm_status="unavailable"` となることがあります（K03 の設計上の制約どおり）。
+  - 現行のフックは新規 TCP 接続（`connect4` / `connect6`）と送信 SKB カウンタ、および明示した 1 プロセスの単発 `argv` 評価のみです。ファイル読み取り（`openat` 等）や子プロセス親子追跡（`execve` / `fork`）は未実装です。
+  - 最小コンテナには `/run` がなくロックファイル作成に事前ディレクトリが必要でした（一般の Linux では通常存在します）。
+  - 本ブランチでの Linux `x86_64` 実機検証、cgroup の symlink 競合（TOCTOU）に対する `openat` + `O_NOFOLLOW | O_DIRECTORY` 硬化、systemd 常駐（M6 後半）、配布署名・SBOM（W2）は未実施です。
+
 ## 文書とOSSの案内
 
 [ドキュメント一覧](docs/README.md)に全資料を目的別にまとめています。[変更履歴](CHANGELOG.md)、[セキュリティ報告](SECURITY.md)、[ライセンス](LICENSE.md)、[補足と第三者の扱い](NOTICE.md)、[第三者の帰属](docs/third-party/veil-rs-MIT.txt)もこちらから辿れます。
