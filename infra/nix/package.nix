@@ -8,12 +8,12 @@ let
   lib = pkgs.lib;
   veilSource = pkgs.fetchgit {
     url = "https://github.com/mt4110/veil-rs.git";
-    rev = "83592f5cfb73059f3eaadefcb98bb38262f2ff78";
-    hash = "sha256-Kcdik2+N8Tqw2j3yhrMcuE1CrAqutu9pmmXMn9HGRmI=";
+    rev = "b452e3bdefd967efaffcf50d3a573c63c5eb12d4";
+    hash = "sha256-K81NbPJYPsxBsbz6B+sueMAmm86+yEhrQqwIgBO2k4U=";
   };
   lock = {
     lockFile = ../../Cargo.lock;
-    outputHashes."veil-config-0.17.0" = "sha256-Kcdik2+N8Tqw2j3yhrMcuE1CrAqutu9pmmXMn9HGRmI=";
+    outputHashes."veil-config-0.22.2" = "sha256-K81NbPJYPsxBsbz6B+sueMAmm86+yEhrQqwIgBO2k4U=";
   };
   workspaceVendor = pkgs.rustPlatform.importCargoLock lock;
   # Snapshot from the pinned 2025-12-01 rust-src component. Checked against
@@ -43,7 +43,7 @@ let
     # assets rather than silently compiling an empty/default ruleset.
     postPatch = ''
       test -f ${veilSource}/crates/veil/rules/default/00_manifest.toml
-      substituteInPlace "$NIX_BUILD_TOP/cargo-vendor-dir/veil-core-0.17.0/src/rules/builtin.rs" \
+      substituteInPlace "$NIX_BUILD_TOP/cargo-vendor-dir/veil-core-0.22.2/src/rules/builtin.rs" \
         --replace-fail '"../veil/rules/default/"' '"${veilSource}/crates/veil/rules/default/"' \
         --replace-fail '"../../../veil/rules/default/00_manifest.toml"' '"${veilSource}/crates/veil/rules/default/00_manifest.toml"'
     '';

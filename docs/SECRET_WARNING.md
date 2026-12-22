@@ -34,7 +34,7 @@ sudo ./veil-warden connect --object ./veil-warden-ebpf --tui --scan-argv 1234:56
 
 ## 実エンジンとの接続
 
-`veil-core` 0.17.0、コミット`83592f5cfb73059f3eaadefcb98bb38262f2ff78`をCargoで固定し、Nixでも取得内容のhashを固定します。未コミットの隣接リポジトリは依存にしません。
+`veil-core` 0.22.2、コミット`b452e3bdefd967efaffcf50d3a573c63c5eb12d4`をCargoで固定し、Nixでも取得内容のhashを固定します。未コミットの隣接リポジトリは依存にしません。
 
 公開APIの`get_default_rules()`、`Rule.pattern.find_iter()`、`Rule.validator`を使い、次の6ルールを照合します。APIが秘密値を含む`Finding`を生成する`scan_content()`は呼びません。ソースコメントの`veil:ignore`はargvの抑制指定として解釈しません。ルールが不足した場合は`failed`です。
 

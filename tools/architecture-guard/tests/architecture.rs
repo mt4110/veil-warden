@@ -534,7 +534,7 @@ fn m5_scan_cannot_mutate_policy_enumerate_processes_or_export_findings() {
     let user = read_toml(&root().join("crates/veil-warden/Cargo.toml"));
     assert_eq!(
         user["dependencies"]["veil-core"]["rev"].as_str(),
-        Some("83592f5cfb73059f3eaadefcb98bb38262f2ff78")
+        Some("b452e3bdefd967efaffcf50d3a573c63c5eb12d4")
     );
     for path in [
         "crates/veil-warden-common/Cargo.toml",
