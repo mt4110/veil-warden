@@ -13,7 +13,7 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
-      - uses: cachix/install-nix-action@b85815f71a6de0ddee80b8a80a98d43f4bcc66c7 # v31
+      - uses: cachix/install-nix-action@6318fe6cd5deb648d66c8525c509e1bf68284989 # v31
       - name: Static checks and architecture guards
         run: nix develop "path:$PWD" --command ./scripts/check.sh
       - name: Build reproducible checks
