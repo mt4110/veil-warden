@@ -126,7 +126,7 @@ async fn observe(
             )?;
         }
     }
-    let mut bpf = Ebpf::load_file(&options.object)?;
+    let mut bpf = crate::loader::load_ebpf(&options.object)?;
     // All maps and both programs must succeed before reporting ready.
     let stats_map = StatsMap::try_from(bpf.take_map("STATS").ok_or("STATS missing")?)?;
     let mut ring = RingBuf::try_from(bpf.take_map("EVENTS").ok_or("EVENTS missing")?)?;

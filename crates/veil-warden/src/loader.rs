@@ -54,6 +54,13 @@ pub fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
     signal_hook::low_level::unregister(term);
     result
 }
+pub(crate) fn load_ebpf(path: &std::path::Path) -> Result<Ebpf, Box<dyn std::error::Error>> {
+    if !crate::cli::is_regular_non_symlink(path) {
+        return Err("eBPF object must exist as a non-symlink regular file".into());
+    }
+    Ok(Ebpf::load_file(path)?)
+}
+
 fn observe(
     options: Options,
     stop: &AtomicBool,
@@ -62,7 +69,7 @@ fn observe(
     let instance = File::create("/run/veil-warden-counter.lock")?;
     instance.try_lock()?;
     let cgroup_path = scope::cgroup_path(&options.cgroup);
-    let mut bpf = Ebpf::load_file(&options.object)?;
+    let mut bpf = load_ebpf(&options.object)?;
     let program: &mut CgroupSkb = bpf
         .program_mut("count_egress")
         .ok_or("count_egress program missing")?

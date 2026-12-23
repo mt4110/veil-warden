@@ -1,5 +1,9 @@
 // SPDX-License-Identifier: MIT
-use std::{path::PathBuf, time::Duration};
+use std::{
+    ffi::OsStr,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
     Counter,
@@ -29,6 +33,45 @@ pub struct Options {
 }
 pub fn parse(
     args: impl Iterator<Item = String>,
+) -> Result<Option<Options>, Box<dyn std::error::Error>> {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|path| path.parent().map(Path::to_path_buf));
+    parse_with_exe(args, exe_dir.as_deref())
+}
+
+pub(crate) fn is_regular_non_symlink(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file() && !meta.is_symlink())
+}
+
+fn is_dir_non_symlink(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir() && !meta.is_symlink())
+}
+
+fn resolve_bundled_object(exe_dir: &Path) -> Option<PathBuf> {
+    let same_dir = exe_dir.join("veil-warden-ebpf");
+    if is_regular_non_symlink(&same_dir) {
+        return Some(same_dir);
+    }
+    if exe_dir.file_name() == Some(OsStr::new("bin"))
+        && let Some(prefix) = exe_dir.parent()
+    {
+        let lib = prefix.join("lib");
+        let pkg_dir = lib.join("veil-warden");
+        let bundled = pkg_dir.join("veil-warden-ebpf");
+        if is_dir_non_symlink(&lib)
+            && is_dir_non_symlink(&pkg_dir)
+            && is_regular_non_symlink(&bundled)
+        {
+            return Some(bundled);
+        }
+    }
+    None
+}
+
+fn parse_with_exe(
+    args: impl Iterator<Item = String>,
+    exe_dir: Option<&Path>,
 ) -> Result<Option<Options>, Box<dyn std::error::Error>> {
     let mut args = args;
     let mut object = None;
@@ -79,7 +122,7 @@ pub fn parse(
             "--help" | "-h" => {
                 println!("Read-only preflight / 読み取り専用診断: veil-warden diagnose --help");
                 println!(
-                    "veil-warden --object PATH [--cgroup /slice/app.service] [--allow-any-host] [--log-format text|json] [--interval-ms 10..60000] [--samples N]\nStandalone --dry-run: in-memory TUI tutorial (no BPF, sockets, or real rules).\nDefault: egress SKB counter. Add connect for TCP connect attempts (not connection success).\nconnect: [--duration-ms 0..600000] [--reader-delay-ms 0..1000 diagnostic]\nDefault observe; connect [--tui] [--enforce] [--deny IP PORT].\nconnect: [--scan-argv PID:START_TICKS] one explicit target-process snapshot; warning only.\nRuntime: policy [--allow-any-host] list | add IP PORT | remove IP PORT."
+                    "veil-warden [--object PATH] [--cgroup /slice/app.service] [--allow-any-host] [--log-format text|json] [--interval-ms 10..60000] [--samples N]\nStandalone --dry-run: in-memory TUI tutorial (no BPF, sockets, or real rules).\nOmitted --object auto-detects a non-symlink veil-warden-ebpf next to the binary or in ../lib/veil-warden/.\nDefault: egress SKB counter. Add connect for TCP connect attempts (not connection success).\nconnect: [--duration-ms 0..600000] [--reader-delay-ms 0..1000 diagnostic]\nDefault observe; connect [--tui] [--enforce] [--deny IP PORT].\nconnect: [--scan-argv PID:START_TICKS] one explicit target-process snapshot; warning only.\nRuntime: policy [--allow-any-host] list | add IP PORT | remove IP PORT."
                 );
                 return Ok(None);
             }
@@ -113,6 +156,12 @@ pub fn parse(
     if tui && log_format == LogFormat::Json {
         return Err("--log-format json cannot be combined with --tui".into());
     }
+    let object = match object {
+        Some(path) => path,
+        None => exe_dir
+            .and_then(resolve_bundled_object)
+            .ok_or("--object is required when no bundled veil-warden-ebpf is found")?,
+    };
     Ok(Some(Options {
         enforce,
         tui,
@@ -124,7 +173,7 @@ pub fn parse(
         mode,
         duration: Duration::from_millis(duration),
         reader_delay: Duration::from_millis(reader_delay),
-        object: object.ok_or("--object is required")?,
+        object,
         interval: Duration::from_millis(interval),
         samples,
     }))
@@ -231,5 +280,71 @@ mod tests {
         ] {
             assert!(parse(args(s)).is_err(), "{s}");
         }
+    }
+    #[test]
+    fn auto_detects_bundled_object_and_rejects_symlinks() {
+        let base = std::env::temp_dir().join(format!(
+            "warden-cli-obj-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let build_dir = base.join("artifacts-build");
+        let pkg_bin = base.join("pkg/bin");
+        let pkg_lib = base.join("pkg/lib/veil-warden");
+        std::fs::create_dir_all(&build_dir).unwrap();
+        std::fs::create_dir_all(&pkg_bin).unwrap();
+        std::fs::create_dir_all(&pkg_lib).unwrap();
+
+        assert!(parse_with_exe(args("connect"), None).is_err());
+        assert!(parse_with_exe(args("connect"), Some(&build_dir)).is_err());
+
+        let same_dir_obj = build_dir.join("veil-warden-ebpf");
+        std::fs::write(&same_dir_obj, b"elf").unwrap();
+        let detected = parse_with_exe(args("connect"), Some(&build_dir))
+            .unwrap()
+            .unwrap();
+        assert_eq!(detected.object, same_dir_obj);
+
+        let explicit = parse_with_exe(args("connect --object /custom/obj"), Some(&build_dir))
+            .unwrap()
+            .unwrap();
+        assert_eq!(explicit.object, PathBuf::from("/custom/obj"));
+
+        let nix_obj = pkg_lib.join("veil-warden-ebpf");
+        std::fs::write(&nix_obj, b"elf").unwrap();
+        let detected_nix = parse_with_exe(args("connect"), Some(&pkg_bin))
+            .unwrap()
+            .unwrap();
+        assert_eq!(detected_nix.object, nix_obj);
+
+        let dir_not_file = base.join("dir-obj");
+        std::fs::create_dir_all(dir_not_file.join("veil-warden-ebpf")).unwrap();
+        assert!(parse_with_exe(args("connect"), Some(&dir_not_file)).is_err());
+
+        #[cfg(unix)]
+        {
+            let sym_dir = base.join("sym-obj");
+            std::fs::create_dir_all(&sym_dir).unwrap();
+            std::os::unix::fs::symlink(&same_dir_obj, sym_dir.join("veil-warden-ebpf")).unwrap();
+            assert!(parse_with_exe(args("connect"), Some(&sym_dir)).is_err());
+
+            let sym_pkg_bin = base.join("sym-pkg/bin");
+            let sym_pkg_lib = base.join("sym-pkg/lib");
+            std::fs::create_dir_all(&sym_pkg_bin).unwrap();
+            std::os::unix::fs::symlink(base.join("pkg/lib"), &sym_pkg_lib).unwrap();
+            assert!(parse_with_exe(args("connect"), Some(&sym_pkg_bin)).is_err());
+
+            let sym_file_bin = base.join("sym-file-pkg/bin");
+            let sym_file_lib = base.join("sym-file-pkg/lib/veil-warden");
+            std::fs::create_dir_all(&sym_file_bin).unwrap();
+            std::fs::create_dir_all(&sym_file_lib).unwrap();
+            std::os::unix::fs::symlink(&nix_obj, sym_file_lib.join("veil-warden-ebpf")).unwrap();
+            assert!(parse_with_exe(args("connect"), Some(&sym_file_bin)).is_err());
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
