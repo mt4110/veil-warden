@@ -27,19 +27,29 @@ Cloudflare registration, organization membership, and deployment are not require
 
 ## Quick start
 
-On an Apple Silicon Mac with Nix installed, run this once from the checkout:
+Choose either **Apple Silicon Mac (sample TUI / dedicated VM)** or **Linux host (self-built via Nix)** to get started in 3 steps.
 
-```sh
-./scripts/install-cli.sh
-```
+### Apple Silicon Mac (3 steps)
 
-Open a new terminal, then open the **sample TUI** from any directory:
+1. **Install the host CLI (once per checkout)**:
 
-```sh
-veil-warden
-```
+   ```sh
+   ./scripts/install-cli.sh
+   ```
 
-The installer builds a native Rust entry point at `~/.local/bin/veil-warden` and adds PATH to `.zshrc` (under `ZDOTDIR` when configured). The installer also builds the native sample renderer. With no command, the CLI opens a dry-run tutorial with three fictional events, no VM startup, and no real traffic or denial. Use b, Enter, n to simulate denial, then Tab, d, Enter, n to remove it. The screen is in Japanese.
+2. **Try the sample TUI (no VM startup or real traffic)**:
+
+   ```sh
+   veil-warden
+   ```
+
+3. **Start real eBPF monitoring inside the dedicated Linux VM**:
+
+   ```sh
+   veil-warden tui
+   ```
+
+The installer builds a native Rust entry point at `~/.local/bin/veil-warden` and adds PATH to `.zshrc` (under `ZDOTDIR` when configured). The installer also builds the native sample renderer. With no command, the CLI opens a dry-run tutorial with three fictional events, no VM startup, and no real traffic or denial. Use `b`, `Enter`, `n` to simulate denial, then `Tab`, `d`, `Enter`, `n` to remove it. The screen is in Japanese.
 
 Run `veil-warden tui` for real monitoring inside the Linux VM. That command starts the VMs, waits for authenticated SSH, builds missing artifacts, runs preflight, and opens the live TUI. The history remains empty until a process in the dedicated cgroup attempts a new TCP connection. Initial downloads can be several GiB. Existing artifacts are reused; after source changes, rerun `./scripts/install-cli.sh` for the Mac launcher and preview, then stop the sandbox and run `veil-warden build` for the VM runtime.
 
@@ -48,6 +58,28 @@ VMs run in the background under macOS launchd and survive terminal closure. They
 Use `veil-warden tui --dry-run` for the sample screen. For the VM, use `veil-warden start`, `veil-warden tui --enforce`, `veil-warden demo`, `veil-warden status`, and `veil-warden stop`. Stop only affects VMs managed by this CLI; existing manually started VMs are reused and preserved. Stop those in their original terminal. Each VM has a 4 GiB memory limit. Logs live in `host-cli/builder.log` and `host-cli/sandbox.log` under the existing state directory. Reinstall if the checkout moves. The installer backs up an existing CLI, and does not delete logs or disks.
 
 Show all help with `veil-warden -h`. For command-specific help, use `veil-warden tui -h` or `veil-warden build --help`. Choose Japanese or English with `--lang ja` or `--lang en`; when omitted, the locale selects Japanese for Japanese locales and English otherwise. Example: `veil-warden --lang ja -h`.
+
+### General Linux host via Nix (3 steps)
+
+1. **Build the CLI and matching eBPF object**:
+
+   ```sh
+   nix --extra-experimental-features 'nix-command flakes' build .#veil-warden --option builders ''
+   ```
+
+2. **Run read-only preflight (no BPF loaded, no system changes)**:
+
+   ```sh
+   ./result/bin/veil-warden diagnose --cgroup /system.slice/app.service --lang en
+   ```
+
+3. **Run explicit opt-in monitoring/enforcement (auto-detects bundled eBPF)**:
+
+   ```sh
+   sudo ./result/bin/veil-warden connect --cgroup /system.slice/app.service --allow-any-host --log-format json
+   ```
+
+When `--object` is omitted, the CLI auto-detects a non-symlink regular `veil-warden-ebpf` either in the binary's directory (`artifacts/build/`) or in `../lib/veil-warden/veil-warden-ebpf` (the Nix package layout); an explicit `--object PATH` always takes precedence. Ten-stage E2E validation passed in an isolated `aarch64` Linux container (`cd1f0aa`), while `x86_64` runtime, M6 persistent systemd units, and signed binary distribution (`W2`) remain unverified / unimplemented. See [Running on a self-managed Linux host](#running-on-a-self-managed-linux-host) below for `--enforce`, runtime `policy` commands, and exact container evidence.
 
 ## Nix package and read-only preflight
 
@@ -149,6 +181,41 @@ Run from an interactive terminal with both VMs started and artifacts built. The 
 ## M5 secret warnings
 
 `connect --scan-argv PID:START_TICKS` evaluates only the explicitly selected test process in the dedicated cgroup. CLI and TUI expose evaluation state, fixed rule IDs and counts, never argument values. Detection is not evidence of transmission and never adds deny rules. Unevaluated results remain distinct from no matches. Limits: 16 KiB, one process, a two-second parent wait, 256 MiB virtual address space and two CPU seconds for the child. See the [specification and limitations](docs/SECRET_WARNING.md) and [M5 evidence](milestones/05-secret-warning/README.md). This research ends at M5; M6 service work is deferred.
+
+## Running on a self-managed Linux host
+
+Cloud/shared hosts often restrict privileges (`CAP_BPF` / `CAP_NET_ADMIN`) or host cgroups, so general Linux execution targets self-managed or isolated on-demand Linux hosts. By default, loading remains restricted to the dedicated VM (`veil-warden-sandbox` + `/warden.slice/warden-test.slice`) unless both `--cgroup` and `--allow-any-host` are supplied explicitly.
+
+```sh
+# 1. Read-only preflight (no BPF loaded, no configuration changes)
+./result/bin/veil-warden diagnose --cgroup /system.slice/app.service --lang en
+
+# 2. Explicit opt-in monitoring and enforcement (JSON Lines; auto-detects ../lib/veil-warden/veil-warden-ebpf)
+sudo ./result/bin/veil-warden connect \
+  --cgroup /system.slice/app.service \
+  --allow-any-host \
+  --log-format json \
+  --enforce --deny 127.0.0.1 19999
+
+# 3. Runtime rule updates from another root terminal
+sudo ./result/bin/veil-warden policy --allow-any-host list
+sudo ./result/bin/veil-warden policy --allow-any-host add ::1 19999
+sudo ./result/bin/veil-warden policy --allow-any-host remove 127.0.0.1 19999
+```
+
+Pass `--object /path/to/veil-warden-ebpf` to override auto-detection (only non-symlink regular files are accepted). `--allow-any-host` alone, the root cgroup, parent slices, `ssh.service` / `sshd.service` / `init.scope` / `veil-warden*`, and symlinks are rejected. `--log-format json` cannot be combined with `--tui`, and `u128` counters are emitted as JSON strings to preserve precision. Exiting detaches links and leaves no persistent deny rules (fail-open).
+
+### Observed validation (`aarch64` isolated Linux container, `cd1f0aa`)
+
+- Environment: `nixos/nix:2.33.1` on Colima `default` (Ubuntu 24.04.3 LTS / `aarch64` / kernel `6.8.0-90-generic` / cgroup v2, `--privileged --cgroupns=private --network=none`)
+- Build & unit tests: `nix build 'path:/src#veil-warden'` succeeded (CLI + `bpfel-unknown-none` v3 + manifest/ELF check); Linux unit tests `34 passed; 0 failed; 2 ignored`
+- Preflight & guards: `diagnose --cgroup /veil-test.slice/app.service` exited `1` (`loader_scope=blocked`, `bpf_loaded=false`); `connect` and `policy list` without `--allow-any-host` exited `1`
+- 10-stage E2E (pure Rust loopback server/client + synthetic `--scan-argv` token): verified M5 `--scan-argv` secret warning without token exposure, IPv4 initial deny (`errno=1`, `decision="deny"`, `policy_id=1`), allow for unlisted destination, non-interference on outside cgroup, runtime IPv6 rule add/deny (`family=6`, `policy_id=2`), runtime rule removal and allow, clean `SIGTERM` `stats` (`final=true`) and `detached` output, and fail-open recovery after exit (`stderr` empty)
+- Known gaps & unverified items:
+  - Short-lived processes can exit before the async reader inspects `/proc/<tgid>/comm`, yielding `comm="unknown"`, `comm_status="unavailable"` (`K03`).
+  - Only new TCP connections (`connect4`/`connect6`), egress SKB counters, and single-process `--scan-argv` snapshots are implemented; file `openat` hooks and `execve`/`fork` descendant tracking are unimplemented.
+  - Minimal containers lacking `/run` require `/run` to exist before creating the lock file.
+  - Native `x86_64` Linux execution, M6 persistent systemd units, and signed binary distribution (`W2`) are unverified / out of scope.
 
 ## OSS information
 

@@ -28,21 +28,31 @@ Cloudflareへの登録・組織参加・デプロイは不要です。Nixとロ�
 
 ## クイックスタート
 
-Apple Silicon Mac と Nix を用意し、このリポジトリで一度だけインストールします。
+用途に合わせて、**Mac（模擬 TUI / 専用 VM）** または **一般 Linux（Nix 手元ビルド）** の最短 3 ステップから始められます。
 
-```sh
-./scripts/install-cli.sh
-```
+### Mac（Apple Silicon）で始める（3 ステップ）
 
-新しいターミナルを開けば、どのディレクトリからでも次の1コマンドで**模擬TUI**を開けます。VMは起動せず、実通信も行いません。
+1. **CLI をインストール（初回のみ）**:
 
-```sh
-veil-warden
-```
+   ```sh
+   ./scripts/install-cli.sh
+   ```
 
-RustでビルドしたMac用コマンドを `~/.local/bin/veil-warden` に配置し、`.zshrc`（`ZDOTDIR`設定時はその配下）へPATHを追記します。画面用のMac実行ファイルも同時に配置します。模擬TUIでは3件の架空イベントが表示され、`b → Enter → n` で拒否、`Tab → d → Enter → n` で解除を体験できます。模擬データであり、Macのアプリは監視しません。画面は日本語です。
+2. **模擬 TUI で操作を体験（VM 起動・実通信なし）**:
 
-**実際のeBPF監視は `veil-warden tui` で起動します。** VMの起動・SSH待機・不足する成果物のビルド・preflightを自動で実行します。初回の依存取得は数GiBになる場合があります。専用cgroupで通信が発生しなければ履歴は空です。ビルド結果は次回も再利用します。ソース更新後は `./scripts/install-cli.sh` でMac用コマンドと模擬画面を更新し、VM実行ファイルは `veil-warden stop`、`veil-warden build` で更新します。
+   ```sh
+   veil-warden
+   ```
+
+3. **専用 Linux VM で実 eBPF 監視を起動**:
+
+   ```sh
+   veil-warden tui
+   ```
+
+Mac 用コマンドは `~/.local/bin/veil-warden`（と模擬画面用実行ファイル）を配置し、`.zshrc`（`ZDOTDIR` 設定時はその配下）へ PATH を追記します。模擬 TUI では 3 件の架空イベントが表示され、`b → Enter → n` で拒否、`Tab → d → Enter → n` で解除を体験できます。模擬データであり、Mac のアプリは監視しません。画面は日本語です。
+
+**`veil-warden tui` は専用 Linux VM 内で実通信を監視します。** VM の起動・SSH 待機・不足する成果物のビルド・preflight を自動で実行します。初回の依存取得は数 GiB になる場合があります。専用 cgroup で通信が発生しなければ履歴は空です。ビルド結果は次回も再利用します。ソース更新後は `./scripts/install-cli.sh` で Mac 用コマンドと模擬画面を更新し、VM 実行ファイルは `veil-warden stop`、`veil-warden build` で更新します。
 
 VMはmacOSのlaunchdでバックグラウンド実行します。ターミナルを閉じてもVMは動作しますが、ログイン時の自動起動は行いません。監視本体は専用Linux VM内で動き、TUIの終了で監視を解除します。常時監視・ルール永続化を行うM6とは別の、起動手順の簡略化です。
 
@@ -59,6 +69,28 @@ VMはmacOSのlaunchdでバックグラウンド実行します。ターミナル
 ヘルプは `veil-warden -h` で表示します。`veil-warden tui -h` のようにコマンド別の説明も確認できます。`--lang ja` または `--lang en` で言語を指定でき、省略時はロケールに合わせます（日本語以外は英語）。例: `veil-warden --lang en -h`。
 
 既存の手動起動VMは再利用し、`stop`では停止しません。元のターミナルで停止してください。VMログは状態ディレクトリの `host-cli/builder.log` と `host-cli/sandbox.log` です。VMごとのメモリ上限は4 GiBです。リポジトリを移動した場合は再インストールします。既存のCLIはバックアップしてから更新し、ログ・ディスクは削除しません。
+
+### 一般 Linux（Nix）で手元ビルド・実行する（3 ステップ）
+
+1. **CLI と対応 eBPF オブジェクトをビルド**:
+
+   ```sh
+   nix --extra-experimental-features 'nix-command flakes' build .#veil-warden --option builders ''
+   ```
+
+2. **読み取り専用の事前診断（BPF ロード・設定変更なし）**:
+
+   ```sh
+   ./result/bin/veil-warden diagnose --cgroup /system.slice/app.service --lang ja
+   ```
+
+3. **明示 opt-in で対象 cgroup を監視・拒否（同梱 eBPF を自動検出）**:
+
+   ```sh
+   sudo ./result/bin/veil-warden connect --cgroup /system.slice/app.service --allow-any-host --log-format json
+   ```
+
+`bin/veil-warden` と同構成の `../lib/veil-warden/veil-warden-ebpf` または同一ディレクトリの `veil-warden-ebpf`（いずれも非 symlink の通常ファイル）を自動検出するため、`--object` は省略できます（明示 `--object PATH` を指定した場合はそちらを優先します）。Linux `aarch64` 隔離コンテナでは 10 段階 E2E まで実測済みですが、`x86_64` 実機実行・systemd 常駐（M6 後半）・署名付き配布（W2）は未実施です。詳細は[自宅・オンデマンド Linux での実行と実測記録](#自宅オンデマンド-linux-での実行と実測記録)を参照してください。
 
 ## Nixパッケージと導入前診断（BPFロードなし）
 
@@ -190,23 +222,22 @@ sudo bpftool -j link show
 
 ```sh
 # 1. 読み取り専用の事前確認（BPFロード・変更なし）
-veil-warden diagnose --cgroup /system.slice/app.service --lang ja
+./result/bin/veil-warden diagnose --cgroup /system.slice/app.service --lang ja
 
-# 2. 明示 opt-in で監視・拒否（JSON Lines 出力）
-sudo veil-warden connect \
-  --object /path/to/veil-warden-ebpf \
+# 2. 明示 opt-in で監視・拒否（同梱の ../lib/veil-warden/veil-warden-ebpf を自動検出）
+sudo ./result/bin/veil-warden connect \
   --cgroup /system.slice/app.service \
   --allow-any-host \
   --log-format json \
   --enforce --deny 127.0.0.1 19999
 
 # 3. 稼働中のルール操作（別ターミナル・root）
-sudo veil-warden policy --allow-any-host list
-sudo veil-warden policy --allow-any-host add ::1 19999
-sudo veil-warden policy --allow-any-host remove 127.0.0.1 19999
+sudo ./result/bin/veil-warden policy --allow-any-host list
+sudo ./result/bin/veil-warden policy --allow-any-host add ::1 19999
+sudo ./result/bin/veil-warden policy --allow-any-host remove 127.0.0.1 19999
 ```
 
-`--allow-any-host` 単独指定、root cgroup、親 slice、`ssh.service` / `sshd.service` / `init.scope` / `veil-warden*`、symlink は拒否します。`--log-format json` は `--tui` と併用できず、`u128` 統計カウンタは精度欠損を避けるため JSON 文字列で出力します。停止時はリンクを解放し、拒否ルールは残りません（fail-open）。
+別の場所の eBPF オブジェクトを指定する場合は `--object /path/to/veil-warden-ebpf` を明示します（明示指定を優先し、非 symlink の通常ファイルのみ受け付けます）。`--allow-any-host` 単独指定、root cgroup、親 slice、`ssh.service` / `sshd.service` / `init.scope` / `veil-warden*`、symlink は拒否します。`--log-format json` は `--tui` と併用できず、`u128` 統計カウンタは精度欠損を避けるため JSON 文字列で出力します。停止時はリンクを解放し、拒否ルールは残りません（fail-open）。
 
 ### 実測記録（隔離 Linux aarch64 コンテナ、`cd1f0aa`）
 
