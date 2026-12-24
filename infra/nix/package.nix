@@ -95,7 +95,7 @@ let
   bundle =
     pkgs.runCommand "veil-warden-0.1.0"
       {
-        nativeBuildInputs = [ pkgs.python3 ];
+        nativeBuildInputs = [ pkgs.rustc ];
         meta = {
           platforms = lib.platforms.linux;
           mainProgram = "veil-warden";
@@ -108,24 +108,9 @@ let
         cp ${src}/LICENSE.md "$out/share/veil-warden/LICENSE.md"
         cp ${src}/NOTICE.md "$out/share/veil-warden/NOTICE.md"
         cp ${src}/docs/NIX_PREFLIGHT.md "$out/share/veil-warden/README.md"
-        python3 - "$out" <<'PY'
-        import hashlib, json, pathlib, re, sys
-        root = pathlib.Path(sys.argv[1])
-        abi = re.search(r'pub const ABI_VERSION: u16 = (\d+);',
-            pathlib.Path('${src}/crates/veil-warden-common/src/lib.rs').read_text())
-        if abi is None:
-            raise SystemExit('Missing event ABI version')
-        files = ['bin/veil-warden', 'lib/veil-warden/veil-warden-ebpf']
-        manifest = {
-            'schema': 'veil-warden-package-v1', 'system': '${pkgs.stdenv.hostPlatform.system}',
-            'source_store_path': '${src}', 'event_abi': int(abi[1]),
-            'bpf_target': 'bpfel-unknown-none', 'bpf_cpu': 'v3',
-            'loader_scope': 'dedicated-sandbox-only', 'deployment_ready': False,
-            'sha256': {p: hashlib.sha256((root / p).read_bytes()).hexdigest() for p in files},
-        }
-        (root / 'share/veil-warden/manifest.json').write_text(json.dumps(manifest, indent=2) + '\n')
-        PY
-        python3 ${src}/scripts/verify-package.py "$out"
+        rustc --edition=2024 -D warnings -O ${src}/tools/warden-qa/main.rs -o "$TMPDIR/warden-qa"
+        "$TMPDIR/warden-qa" write-manifest "$out" "${src}" "${pkgs.stdenv.hostPlatform.system}"
+        "$TMPDIR/warden-qa" verify-package "$out"
         # A package check, not an attach test. All diagnostics bypass the loader.
         "$out/bin/veil-warden" diagnose --help >/dev/null
       '';

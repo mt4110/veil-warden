@@ -3,11 +3,14 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 cargo fmt --all -- --check
-rustfmt --edition 2024 --check tools/host-cli/main.rs
-mkdir -p target/host-cli
+rustfmt --edition 2024 --check tools/host-cli/main.rs tools/warden-qa/main.rs
+mkdir -p target/host-cli target/warden-qa
 WARDEN_REPO="$PWD" WARDEN_NIX="$(command -v nix)" rustc --edition=2024 -D warnings \
   --test tools/host-cli/main.rs -o target/host-cli/tests
 ./target/host-cli/tests
+rustc --edition=2024 -D warnings --test tools/warden-qa/main.rs -o target/warden-qa/tests
+./target/warden-qa/tests
+rustc --edition=2024 -D warnings -O tools/warden-qa/main.rs -o target/warden-qa/warden-qa
 cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo test --locked --workspace
 if [[ "$(uname -s)" == Darwin && "$(uname -m)" == arm64 ]]; then
@@ -17,9 +20,8 @@ if [[ "$(uname -s)" == Darwin && "$(uname -m)" == arm64 ]]; then
     --target aarch64-apple-darwin --target-dir "$PWD/target"
   cp target/aarch64-apple-darwin/debug/veil-warden target/host-cli/veil-warden-preview
   python3 tests/host/test_dry_run.py target/host-cli/veil-warden
-  python3 tests/host/test_diagnose.py target/host-cli/veil-warden-preview
+  ./target/warden-qa/warden-qa test-diagnose target/host-cli/veil-warden-preview
 fi
-python3 -m unittest discover -s tests/unit -v
 markdownlint-cli2
 nixfmt --check flake.nix infra/nixos/vm.nix infra/nix/package.nix
 shellcheck scripts/*.sh
