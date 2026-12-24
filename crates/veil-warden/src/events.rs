@@ -15,7 +15,6 @@ use aya::{
 use std::{
     fs::{self, File},
     io::{self, Write},
-    os::unix::fs::DirBuilderExt,
     path::Path,
     sync::{
         Arc,
@@ -116,12 +115,16 @@ enum OwnedLink {
 }
 
 impl OwnedLink {
-    fn detach_cleanly(self) {
+    fn finish(self, keep_pinned: bool) {
         match self {
             Self::Unpinned(link) => drop(link),
             Self::Pinned(pinned) => {
-                if let Ok(fd_link) = pinned.unpin() {
-                    drop(fd_link);
+                if keep_pinned {
+                    // Intentionally leave the bpffs entry pinned for zero-downtime
+                    // graceful restart; dropping PinnedLink does not unlink it.
+                    drop(pinned);
+                } else if let Err(err) = pinned.unpin() {
+                    eprintln!("veil-warden: failed to unpin bpffs link on exit: {err}");
                 }
             }
         }
@@ -133,32 +136,52 @@ fn pin_links_with_handoff(
     link4: FdLink,
     link6: FdLink,
 ) -> Result<(OwnedLink, OwnedLink), Error> {
-    crate::scope::validate_pin_dir(pin_dir)?;
-    if let Ok(meta) = fs::symlink_metadata(pin_dir) {
-        if !meta.is_dir() || meta.is_symlink() {
-            return Err("pin-dir exists and is not a regular directory".into());
-        }
-    } else {
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(pin_dir)?;
-    }
-    let p4 = pin_dir.join("connect4");
-    let p6 = pin_dir.join("connect6");
-    // New FdLinks are ALREADY attached in kernel (ALLOW_MULTI), so removing stale
-    // pinned links from a prior SIGKILL'd process and pinning the new ones leaves
-    // zero unprotected window during monitor respawn.
-    let _ = fs::remove_file(&p4);
-    let _ = fs::remove_file(&p6);
+    let _dir_fd = crate::scope::open_or_create_pin_dir(pin_dir)?;
+    let pid = std::process::id();
+    let name4 = format!("connect4.{pid}");
+    let name6 = format!("connect6.{pid}");
+    let p4 = pin_dir.join(&name4);
+    let p6 = pin_dir.join(&name6);
+
+    // Pin the new (already attached, ALLOW_MULTI) links to generation-specific
+    // names BEFORE removing any stale pins from a previous instance. If either
+    // pin fails, old pinned links remain untouched and enforcing in the kernel.
     let pinned4 = link4.pin(&p4)?;
     let pinned6 = match link6.pin(&p6) {
         Ok(p) => p,
         Err(e) => {
-            let _ = pinned4.unpin();
+            if let Err(unpin_err) = pinned4.unpin() {
+                eprintln!(
+                    "veil-warden: rollback unpin failed for {}: {unpin_err}",
+                    p4.display()
+                );
+            }
             return Err(e.into());
         }
     };
+
+    // Both new links are now attached AND pinned; safely retire stale pins
+    // left behind by a prior SIGKILL'd or --keep-pinned-on-exit instance.
+    if let Ok(entries) = fs::read_dir(pin_dir) {
+        for entry in entries.flatten() {
+            let fname = entry.file_name();
+            let Some(s) = fname.to_str() else {
+                continue;
+            };
+            let is_stale_pin = (s == "connect4"
+                || s == "connect6"
+                || s.starts_with("connect4.")
+                || s.starts_with("connect6."))
+                && s != name4
+                && s != name6;
+            if is_stale_pin && let Err(err) = fs::remove_file(entry.path()) {
+                eprintln!(
+                    "veil-warden: failed to remove stale pin {}: {err}",
+                    entry.path().display()
+                );
+            }
+        }
+    }
     Ok((OwnedLink::Pinned(pinned4), OwnedLink::Pinned(pinned6)))
 }
 
@@ -286,12 +309,20 @@ async fn observe(
         }
         Ok(stats)
     }.await;
-    // On clean exit (including SIGTERM/SIGINT), detach and unpin both owned links.
-    // On SIGKILL, pinned links intentionally remain active in bpffs until replaced or unpinned.
-    link6.detach_cleanly();
-    link4.detach_cleanly();
-    if let Some(ref pin_dir) = options.pin_dir {
-        let _ = fs::remove_dir(pin_dir);
+    // On clean exit (SIGTERM/SIGINT/duration), detach and unpin both owned links
+    // unless --keep-pinned-on-exit was explicitly requested for zero-downtime restart.
+    // On SIGKILL, pinned links always remain active in bpffs until replaced or unpinned.
+    link6.finish(options.keep_pinned_on_exit);
+    link4.finish(options.keep_pinned_on_exit);
+    if !options.keep_pinned_on_exit
+        && let Some(ref pin_dir) = options.pin_dir
+        && let Err(err) = fs::remove_dir(pin_dir)
+        && err.kind() != io::ErrorKind::NotFound
+    {
+        eprintln!(
+            "veil-warden: failed to remove pin-dir {}: {err}",
+            pin_dir.display()
+        );
     }
     let result = match result {
         Ok(mut stats) => {

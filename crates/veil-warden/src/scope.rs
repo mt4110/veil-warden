@@ -95,6 +95,82 @@ pub fn open_cgroup_dir(scope: &str) -> std::io::Result<std::fs::File> {
     open_dir_chain(Path::new(CGROUP_ROOT), scope)
 }
 
+#[cfg(target_os = "linux")]
+const BPF_FS_MAGIC: i64 = 0xcafe_4a11;
+
+#[cfg(target_os = "linux")]
+fn open_or_create_dir_chain(
+    mount: &Path,
+    rel: &str,
+    require_bpffs: bool,
+    require_root_owner: bool,
+) -> std::io::Result<std::fs::File> {
+    use rustix::fs::{Mode, OFlags, fstat, fstatfs, mkdirat, open, openat};
+    use std::io;
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let mut dir = open(mount, flags, Mode::empty())
+        .map_err(|e| io::Error::from_raw_os_error(e.raw_os_error()))?;
+    if require_bpffs {
+        let sfs = fstatfs(&dir).map_err(|e| io::Error::from_raw_os_error(e.raw_os_error()))?;
+        if sfs.f_type != BPF_FS_MAGIC {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "pin-dir root is not mounted as bpffs",
+            ));
+        }
+    }
+    for part in rel.split('/') {
+        let next = match openat(&dir, part, flags, Mode::empty()) {
+            Ok(fd) => fd,
+            Err(err) if err == rustix::io::Errno::NOENT => {
+                match mkdirat(&dir, part, Mode::RWXU) {
+                    Ok(()) => {}
+                    Err(e) if e == rustix::io::Errno::EXIST => {}
+                    Err(e) => return Err(io::Error::from_raw_os_error(e.raw_os_error())),
+                }
+                openat(&dir, part, flags, Mode::empty())
+                    .map_err(|e| io::Error::from_raw_os_error(e.raw_os_error()))?
+            }
+            Err(err) => return Err(io::Error::from_raw_os_error(err.raw_os_error())),
+        };
+        if require_bpffs {
+            let sfs = fstatfs(&next).map_err(|e| io::Error::from_raw_os_error(e.raw_os_error()))?;
+            if sfs.f_type != BPF_FS_MAGIC {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "pin-dir segment is not on bpffs",
+                ));
+            }
+        }
+        let st = fstat(&next).map_err(|e| io::Error::from_raw_os_error(e.raw_os_error()))?;
+        if require_root_owner && st.st_uid != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "pin-dir must be owned by root",
+            ));
+        }
+        if (st.st_mode & 0o022) != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "pin-dir must not be group- or world-writable",
+            ));
+        }
+        dir = next;
+    }
+    Ok(dir.into())
+}
+
+#[cfg(target_os = "linux")]
+pub fn open_or_create_pin_dir(pin_dir: &Path) -> std::io::Result<std::fs::File> {
+    use std::io;
+    validate_pin_dir(pin_dir).map_err(|msg| io::Error::new(io::ErrorKind::InvalidInput, msg))?;
+    let s = pin_dir
+        .to_str()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "pin-dir must be UTF-8"))?;
+    let rel = &s[BPFFS_ROOT.len() + 1..];
+    open_or_create_dir_chain(Path::new(BPFFS_ROOT), rel, true, true)
+}
+
 pub fn non_symlink_directory(mount: &Path, scope: &str) -> bool {
     if validate_scope(scope).is_err() {
         return false;
@@ -205,5 +281,38 @@ mod tests {
         assert!(open_dir_chain(&root_link, "/system.slice/app.service").is_err());
 
         assert!(open_dir_chain(&base, "/system.slice").is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn open_or_create_dir_chain_rejects_symlinks_non_bpffs_and_writable_dirs() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = std::env::temp_dir().join(format!(
+            "warden-pin-dir-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+
+        // Requiring bpffs on a regular tmpfs/ext4 directory must fail.
+        assert!(open_or_create_dir_chain(&base, "sub/run", true, false).is_err());
+
+        // Creating a nested 0700 directory without bpffs check succeeds.
+        assert!(open_or_create_dir_chain(&base, "sub/run", false, false).is_ok());
+
+        // Symlink segment must be rejected with O_NOFOLLOW.
+        std::os::unix::fs::symlink(base.join("sub"), base.join("sym")).unwrap();
+        assert!(open_or_create_dir_chain(&base, "sym/run", false, false).is_err());
+
+        // Group/world-writable directory must be rejected.
+        let wide = base.join("wide");
+        std::fs::create_dir_all(&wide).unwrap();
+        std::fs::set_permissions(&wide, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(open_or_create_dir_chain(&base, "wide", false, false).is_err());
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
