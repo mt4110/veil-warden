@@ -95,7 +95,10 @@ let
   bundle =
     pkgs.runCommand "veil-warden-0.1.0"
       {
-        nativeBuildInputs = [ pkgs.rustc ];
+        nativeBuildInputs = [
+          pkgs.rustc
+          pkgs.stdenv.cc
+        ];
         meta = {
           platforms = lib.platforms.linux;
           mainProgram = "veil-warden";
