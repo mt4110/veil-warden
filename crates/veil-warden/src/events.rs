@@ -138,8 +138,10 @@ fn pin_links_with_handoff(
 ) -> Result<(OwnedLink, OwnedLink), Error> {
     let _dir_fd = crate::scope::open_or_create_pin_dir(pin_dir)?;
     let pid = std::process::id();
-    let name4 = format!("connect4.{pid}");
-    let name6 = format!("connect6.{pid}");
+    // Linux bpffs rejects '.' in pinned object names with EPERM (kernel/bpf/inode.c),
+    // so use '_' as the generation separator.
+    let name4 = format!("connect4_{pid}");
+    let name6 = format!("connect6_{pid}");
     let p4 = pin_dir.join(&name4);
     let p6 = pin_dir.join(&name6);
 
@@ -170,8 +172,8 @@ fn pin_links_with_handoff(
             };
             let is_stale_pin = (s == "connect4"
                 || s == "connect6"
-                || s.starts_with("connect4.")
-                || s.starts_with("connect6."))
+                || s.starts_with("connect4_")
+                || s.starts_with("connect6_"))
                 && s != name4
                 && s != name6;
             if is_stale_pin && let Err(err) = fs::remove_file(entry.path()) {
