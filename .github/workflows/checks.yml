@@ -23,5 +23,9 @@ jobs:
       - name: Build Nix package and check read-only diagnostics
         run: |
           nix --extra-experimental-features 'nix-command flakes' build .#veil-warden --out-link result-package
-          nix develop . --command python3 scripts/verify-package.py ./result-package
-          nix develop . --command python3 tests/host/test_diagnose.py ./result-package/bin/veil-warden
+          nix develop . --command bash -euo pipefail -c '
+            mkdir -p target/warden-qa
+            rustc --edition=2024 -D warnings -O tools/warden-qa/main.rs -o target/warden-qa/warden-qa
+            ./target/warden-qa/warden-qa verify-package ./result-package
+            ./target/warden-qa/warden-qa test-diagnose ./result-package/bin/veil-warden
+          '

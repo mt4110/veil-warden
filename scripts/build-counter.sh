@@ -12,9 +12,13 @@ mkdir -p "$cache_root"
 # Hold the lock through the final artifact snapshot, not just one cargo command.
 exec 9>"$cache_root/veil-warden-build.lock"
 flock -n 9 || { echo 'Another veil-warden build is active; retry after it finishes.' >&2; exit 1; }
+qa_bin="$cache_root/warden-qa-$$"
+cleanup_qa() { rm -f "$qa_bin"; }
+trap cleanup_qa EXIT
+nix --extra-experimental-features "nix-command flakes" develop "path:$PWD" \
+  --command rustc --edition=2024 -D warnings -O "$PWD/tools/warden-qa/main.rs" -o "$qa_bin"
 source_identity() {
-  nix --extra-experimental-features "nix-command flakes" develop "path:$PWD" \
-    --command python3 scripts/build-source-key.py "$PWD" | tail -n 1
+  "$qa_bin" build-source-key "$PWD" | tail -n 1
 }
 source_key=$(source_identity)
 [[ "$source_key" =~ ^[0-9a-f]{64}$ ]] || { echo 'Invalid build source identity.' >&2; exit 1; }

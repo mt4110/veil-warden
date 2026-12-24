@@ -12,7 +12,7 @@ builder_dir="/home/builder/warden-m1-$build_revision"
 ssh "${builder_options[@]}" -p 32222 builder@127.0.0.1 \
   "set -eu; cd '$builder_dir'; CARGO_TARGET_DIR=\$(cat output/cargo-target-dir); export CARGO_TARGET_DIR; nix --extra-experimental-features 'nix-command flakes' develop 'path:$builder_dir' -c cargo test --locked -p veil-warden --target aarch64-unknown-linux-gnu --no-run --message-format=json" \
   > "$build/test-build.json"
-fixture=$(python3 -c 'import json,sys; print(next(r["executable"] for r in (json.loads(line) for line in open(sys.argv[1]) if line.startswith("{")) if r.get("executable") and r.get("profile",{}).get("test")))' "$build/test-build.json")
+fixture=$(jq -r 'select(.executable != null and .profile.test == true) | .executable' "$build/test-build.json" | head -n 1)
 scp "${builder_options[@]}" -P 32222 "builder@127.0.0.1:$fixture" "$build/veil-warden-tests"
 # Establish this boot's verified loopback SSH state using the existing helper.
 "$repo/scripts/ssh-vm.sh" true

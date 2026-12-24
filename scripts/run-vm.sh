@@ -13,16 +13,17 @@ if [[ ! -e "$state/private/operator" ]]; then
   ssh-keygen -q -t ed25519 -N '' -C 'veil-warden-local-vm' -f "$state/private/operator"
 fi
 cp "$state/private/operator.pub" "$state/public-keys/operator.pub"
-python3 "$repo/scripts/validate-public-keys.py" "$state/public-keys"
+qa_bin="$state/warden-qa-$$"
+cleanup_qa() { rm -f "$qa_bin"; }
+trap cleanup_qa EXIT
+nix --extra-experimental-features 'nix-command flakes' develop "path:$repo" --command \
+  rustc --edition=2024 -D warnings -O "$repo/tools/warden-qa/main.rs" -o "$qa_bin"
+"$qa_bin" validate-public-keys "$state/public-keys"
 keys=$(nix-store --add "$state/public-keys")
 run=$(mktemp -d "$state/sandbox/runs/boot.XXXXXXXX")
 printf '%s\n' "$run" > "$state/sandbox/current-run"
 bundle=$(cat "$state/sandbox/build-path")
-ref=$(python3 - "$repo/flake.lock" <<'PY'
-import json, sys
-print('github:NixOS/nixpkgs/' + json.load(open(sys.argv[1]))['nodes']['nixpkgs']['locked']['rev'])
-PY
-)
+ref="github:NixOS/nixpkgs/$(jq -r '.nodes.nixpkgs.locked.rev' "$repo/flake.lock")"
 if [[ "$(uname -s)" == Darwin ]]; then
   qemu=$(nix build "$ref#darwin.linux-builder.nixosConfig.virtualisation.qemu.package" --no-link --print-out-paths)
   accelerator="hvf:tcg"
@@ -30,14 +31,7 @@ else
   qemu=$(nix build "$ref#qemu_kvm" --no-link --print-out-paths)
   accelerator="kvm:tcg"
 fi
-read -r cpus memory port < <(python3 - "$repo/config/sandbox.toml" <<'PY'
-import sys, tomllib
-m = tomllib.load(open(sys.argv[1], 'rb'))['m0']
-if m['ssh_bind'] != '127.0.0.1' or m['scope'] != '/warden.slice/warden-test.slice' or m['attach_enabled']:
-    raise SystemExit('M0 policy is outside the allowed sandbox')
-print(m['cpus'], m['memory_mib'], m['ssh_port'])
-PY
-)
+read -r cpus memory port < <("$qa_bin" m0-policy "$repo/config/sandbox.toml")
 exec "$qemu/bin/qemu-system-aarch64" \
   -machine "virt,gic-version=2,accel=$accelerator" -cpu max \
   -name veil-warden-sandbox -m "$memory" -smp "$cpus" \
