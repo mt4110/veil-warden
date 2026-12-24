@@ -14,7 +14,11 @@ static STATS: PerCpuArray<u64> = PerCpuArray::with_max_entries(STAT_ENTRIES, 0);
 #[map]
 static MODE: Array<u32> = Array::with_max_entries(1, 0);
 #[map]
+static ACTIVE_BANK: Array<u32> = Array::with_max_entries(1, 0);
+#[map]
 static DENY_DESTINATIONS: HashMap<RuleKey, u32> = HashMap::with_max_entries(POLICY_CAPACITY, 0);
+#[map]
+static DENY_DESTINATIONS_ALT: HashMap<RuleKey, u32> = HashMap::with_max_entries(POLICY_CAPACITY, 0);
 
 #[inline(always)]
 fn increment(index: u32) {
@@ -56,8 +60,15 @@ fn decide(ctx: &SockAddrContext, family: u8) -> i32 {
     let key = rule_key(address, family, port, TCP);
     let mode = MODE.get(0).copied().unwrap_or(0);
     // SAFETY: copy the map value immediately; no reference escapes this lookup.
+    // Double-buffered bank selection allows atomic policy replacement without an
+    // unprotected remove-then-add window.
     let policy_id = if mode == ENFORCE {
-        unsafe { DENY_DESTINATIONS.get(&key).copied().unwrap_or(0) }
+        let bank = ACTIVE_BANK.get(0).copied().unwrap_or(0);
+        if bank == 0 {
+            unsafe { DENY_DESTINATIONS.get(&key).copied().unwrap_or(0) }
+        } else {
+            unsafe { DENY_DESTINATIONS_ALT.get(&key).copied().unwrap_or(0) }
+        }
     } else {
         0
     };

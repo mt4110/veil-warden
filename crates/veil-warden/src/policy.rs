@@ -42,15 +42,35 @@ pub fn parse_client_args(args: &[String]) -> Result<(bool, &[String]), Box<dyn s
         [op, ip, port] if op == "add" || op == "remove" => {
             key(ip, port)?;
         }
-        _ => return Err("policy [--allow-any-host] list | add IP PORT | remove IP PORT".into()),
+        [op, pairs @ ..] if op == "replace" => {
+            if pairs.is_empty()
+                || !pairs.len().is_multiple_of(2)
+                || pairs.len() / 2 > veil_warden_common::POLICY_CAPACITY as usize
+            {
+                return Err(
+                    "policy replace requires 1..=16 IP PORT pairs (e.g. replace 127.0.0.1 8080)"
+                        .into(),
+                );
+            }
+            for chunk in pairs.chunks_exact(2) {
+                key(&chunk[0], &chunk[1])?;
+            }
+        }
+        _ => {
+            return Err(
+                "policy [--allow-any-host] list | add IP PORT | remove IP PORT | replace IP PORT [IP PORT ...]"
+                    .into(),
+            );
+        }
     }
     Ok((allow_any_host, rest))
 }
 #[cfg(target_os = "linux")]
 pub mod control {
     use super::*;
-    use aya::maps::{HashMap, MapData};
+    use aya::maps::{Array, HashMap, MapData};
     use std::{
+        collections::BTreeSet,
         os::linux::net::SocketAddrExt,
         os::unix::net::{SocketAddr, UnixListener, UnixStream},
         time::Duration,
@@ -61,21 +81,28 @@ pub mod control {
     type Error = Box<dyn std::error::Error>;
     pub struct Controller {
         pub listener: tokio::net::UnixListener,
-        map: HashMap<MapData, RuleKey, u32>,
+        banks: [HashMap<MapData, RuleKey, u32>; 2],
+        active_bank_map: Array<MapData, u32>,
+        active_bank: usize,
         enforce: bool,
         next_id: u32,
     }
     impl Controller {
         pub fn new(
-            map: HashMap<MapData, RuleKey, u32>,
+            bank0: HashMap<MapData, RuleKey, u32>,
+            bank1: HashMap<MapData, RuleKey, u32>,
+            mut active_bank_map: Array<MapData, u32>,
             enforce: bool,
             initial: Option<RuleKey>,
         ) -> Result<Self, Error> {
             let listener = UnixListener::bind_addr(&SocketAddr::from_abstract_name(SOCKET)?)?;
             listener.set_nonblocking(true)?;
+            active_bank_map.set(0, 0, 0)?;
             let mut this = Self {
                 listener: tokio::net::UnixListener::from_std(listener)?,
-                map,
+                banks: [bank0, bank1],
+                active_bank_map,
+                active_bank: 0,
                 enforce,
                 next_id: 1,
             };
@@ -84,10 +111,7 @@ pub mod control {
             }
             Ok(this)
         }
-        pub(crate) fn add(&mut self, k: RuleKey) -> Result<u32, Error> {
-            if !self.enforce {
-                return Err("observe mode cannot change deny rules".into());
-            }
+        fn validate_rule_key(k: RuleKey) -> Result<(), Error> {
             if k[19] != TCP
                 || !matches!(k[18], 4 | 6)
                 || k[16..18] == [0, 0]
@@ -95,15 +119,64 @@ pub mod control {
             {
                 return Err("invalid TCP destination tuple".into());
             }
+            Ok(())
+        }
+        fn clear_bank(map: &mut HashMap<MapData, RuleKey, u32>) -> Result<(), Error> {
+            let keys: Vec<RuleKey> = map.keys().collect::<Result<Vec<_>, _>>()?;
+            for k in keys {
+                let _ = map.remove(&k);
+            }
+            Ok(())
+        }
+        pub(crate) fn add(&mut self, k: RuleKey) -> Result<u32, Error> {
+            if !self.enforce {
+                return Err("observe mode cannot change deny rules".into());
+            }
+            Self::validate_rule_key(k)?;
             let id = self.next_id;
             let next = id.checked_add(1).ok_or("policy ID exhausted")?;
             // BPF_NOEXIST: duplicate keys and capacity errors leave the map unchanged.
-            self.map.insert(k, id, 1)?;
+            self.banks[self.active_bank].insert(k, id, 1)?;
             self.next_id = next;
             Ok(id)
         }
+        pub(crate) fn replace(&mut self, keys: &[RuleKey]) -> Result<Vec<u32>, Error> {
+            if !self.enforce {
+                return Err("observe mode cannot change deny rules".into());
+            }
+            if keys.is_empty() || keys.len() > POLICY_CAPACITY as usize {
+                return Err("replace requires 1..=16 rules".into());
+            }
+            let mut unique = BTreeSet::new();
+            for &k in keys {
+                Self::validate_rule_key(k)?;
+                if !unique.insert(k) {
+                    return Err("duplicate destination in replace request".into());
+                }
+            }
+            let next_bank = 1 - self.active_bank;
+            Self::clear_bank(&mut self.banks[next_bank])?;
+            let mut assigned = Vec::with_capacity(keys.len());
+            let mut next_id = self.next_id;
+            for &k in keys {
+                let id = next_id;
+                next_id = id.checked_add(1).ok_or("policy ID exhausted")?;
+                self.banks[next_bank].insert(k, id, 1)?;
+                assigned.push(id);
+            }
+            // Atomic kernel bank switch: every concurrent connect() observes either
+            // the complete previous table or the complete replacement table.
+            self.active_bank_map.set(0, next_bank as u32, 0)?;
+            let prev_bank = self.active_bank;
+            self.active_bank = next_bank;
+            self.next_id = next_id;
+            Self::clear_bank(&mut self.banks[prev_bank])?;
+            Ok(assigned)
+        }
         pub(crate) fn rules(&self) -> Result<Vec<(RuleKey, u32)>, Error> {
-            let mut rules = self.map.iter().collect::<Result<Vec<_>, _>>()?;
+            let mut rules = self.banks[self.active_bank]
+                .iter()
+                .collect::<Result<Vec<_>, _>>()?;
             rules.sort_by_key(|(key, _)| *key);
             Ok(rules)
         }
@@ -111,12 +184,12 @@ pub mod control {
             if !self.enforce {
                 return Err("observe mode cannot change deny rules".into());
             }
-            self.map.remove(&key)?;
+            self.banks[self.active_bank].remove(&key)?;
             Ok(())
         }
         fn list(&self) -> Result<String, Error> {
             let mut rows = Vec::new();
-            for item in self.map.iter() {
+            for item in self.banks[self.active_bank].iter() {
                 let (k, id) = item?;
                 rows.push(format!(
                     "rule id={id} destination={} protocol=tcp",
@@ -157,7 +230,26 @@ pub mod control {
                         self.list()?
                     ))
                 }
-                _ => Err("expected list | add IP PORT | remove IP PORT".into()),
+                ["replace", pairs @ ..] => {
+                    if pairs.is_empty() || !pairs.len().is_multiple_of(2) {
+                        return Err("expected replace IP PORT [IP PORT ...]".into());
+                    }
+                    let mut keys = Vec::with_capacity(pairs.len() / 2);
+                    for chunk in pairs.chunks_exact(2) {
+                        keys.push(key(chunk[0], chunk[1])?);
+                    }
+                    let ids = self.replace(&keys)?;
+                    let summary = ids.iter().map(u32::to_string).collect::<Vec<_>>().join(",");
+                    Ok(format!(
+                        "replaced count={} ids={summary}\n{}",
+                        ids.len(),
+                        self.list()?
+                    ))
+                }
+                _ => Err(
+                    "expected list | add IP PORT | remove IP PORT | replace IP PORT [IP PORT ...]"
+                        .into(),
+                ),
             }
         }
         pub async fn serve(&mut self, mut stream: tokio::net::UnixStream) -> Result<(), Error> {
@@ -167,9 +259,9 @@ pub mod control {
             // The request ends at EOF. Bound allocation and time even for local root.
             let exchange = async {
                 let mut bytes = Vec::new();
-                (&mut stream).take(257).read_to_end(&mut bytes).await?;
-                let result = if bytes.len() > 256 {
-                    Err("request exceeds 256 bytes".into())
+                (&mut stream).take(1025).read_to_end(&mut bytes).await?;
+                let result = if bytes.len() > 1024 {
+                    Err("request exceeds 1024 bytes".into())
                 } else {
                     std::str::from_utf8(&bytes)
                         .map_err(|e| -> Error { e.into() })
@@ -264,11 +356,17 @@ mod tests {
         let add_args = args("--allow-any-host add 127.0.0.1 8080");
         let (allow, cmd) = parse_client_args(&add_args).unwrap();
         assert!(allow && cmd == ["add", "127.0.0.1", "8080"]);
+        let replace_args = args("--allow-any-host replace 127.0.0.1 8080 ::1 9090");
+        let (allow, cmd) = parse_client_args(&replace_args).unwrap();
+        assert!(allow && cmd == ["replace", "127.0.0.1", "8080", "::1", "9090"]);
         for bad in [
             "",
             "--allow-any-host",
             "--allow-any-host add 127.0.0.1 0",
             "add --allow-any-host 127.0.0.1 8080",
+            "replace",
+            "replace 127.0.0.1",
+            "replace 127.0.0.1 0",
         ] {
             assert!(parse_client_args(&args(bad)).is_err(), "{bad}");
         }

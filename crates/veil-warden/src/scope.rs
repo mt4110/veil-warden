@@ -5,6 +5,30 @@ use std::path::{Path, PathBuf};
 pub const TEST_SCOPE: &str = "/warden.slice/warden-test.slice";
 pub const SANDBOX_HOSTNAME: &str = "veil-warden-sandbox";
 pub const CGROUP_ROOT: &str = "/sys/fs/cgroup";
+pub const BPFFS_ROOT: &str = "/sys/fs/bpf";
+
+pub fn validate_pin_dir(path: &Path) -> Result<(), &'static str> {
+    let Some(s) = path.to_str() else {
+        return Err("pin-dir must be valid UTF-8");
+    };
+    if !s.starts_with("/sys/fs/bpf/") || s.len() > 256 || s.ends_with('/') {
+        return Err("pin-dir must be a non-root path under /sys/fs/bpf/");
+    }
+    let rel = &s["/sys/fs/bpf/".len()..];
+    if rel.is_empty()
+        || rel.split('/').any(|c| {
+            c.is_empty()
+                || c == "."
+                || c == ".."
+                || !c
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+        })
+    {
+        return Err("pin-dir contains invalid path segment");
+    }
+    Ok(())
+}
 
 pub fn validate_scope(scope: &str) -> Result<(), &'static str> {
     if !scope.starts_with('/') || scope.len() > 1024 || scope.ends_with('/') {
@@ -133,6 +157,22 @@ mod tests {
             cgroup_path("/system.slice/app.service"),
             PathBuf::from("/sys/fs/cgroup/system.slice/app.service")
         );
+    }
+
+    #[test]
+    fn pin_dir_stays_under_sys_fs_bpf() {
+        assert!(validate_pin_dir(Path::new("/sys/fs/bpf/veil-warden-test")).is_ok());
+        assert!(validate_pin_dir(Path::new("/sys/fs/bpf/arena/run-1")).is_ok());
+        for bad in [
+            "/sys/fs/bpf",
+            "/sys/fs/bpf/",
+            "/tmp/veil-warden",
+            "/sys/fs/bpf/../etc",
+            "/sys/fs/bpf/veil-warden/",
+            "/sys/fs/bpf/bad space",
+        ] {
+            assert!(validate_pin_dir(Path::new(bad)).is_err(), "{bad}");
+        }
     }
 
     #[cfg(target_os = "linux")]

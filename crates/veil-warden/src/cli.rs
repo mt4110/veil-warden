@@ -21,6 +21,7 @@ pub struct Options {
     pub tui: bool,
     pub scan_argv: Option<crate::scan::Target>,
     pub initial_rule: Option<veil_warden_common::RuleKey>,
+    pub pin_dir: Option<PathBuf>,
     pub cgroup: String,
     pub allow_any_host: bool,
     pub log_format: LogFormat,
@@ -79,6 +80,7 @@ fn parse_with_exe(
     let mut tui = false;
     let mut scan_argv = None;
     let mut initial_rule = None;
+    let mut pin_dir = None;
     let mut cgroup = None;
     let mut allow_any_host = false;
     let mut log_format = None;
@@ -114,6 +116,11 @@ fn parse_with_exe(
                 let port = args.next().ok_or("missing deny port")?;
                 initial_rule = Some(crate::policy::key(&ip, &port)?);
             }
+            "--pin-dir" if pin_dir.is_none() => {
+                let value = PathBuf::from(args.next().ok_or("missing pin-dir path")?);
+                crate::scope::validate_pin_dir(&value)?;
+                pin_dir = Some(value);
+            }
             "connect" if mode == Mode::Counter => mode = Mode::Connect,
             "--duration-ms" => duration = args.next().ok_or("missing duration")?.parse()?,
             "--reader-delay-ms" => {
@@ -122,7 +129,7 @@ fn parse_with_exe(
             "--help" | "-h" => {
                 println!("Read-only preflight / 読み取り専用診断: veil-warden diagnose --help");
                 println!(
-                    "veil-warden [--object PATH] [--cgroup /slice/app.service] [--allow-any-host] [--log-format text|json] [--interval-ms 10..60000] [--samples N]\nStandalone --dry-run: in-memory TUI tutorial (no BPF, sockets, or real rules).\nOmitted --object auto-detects a non-symlink veil-warden-ebpf next to the binary or in ../lib/veil-warden/.\nDefault: egress SKB counter. Add connect for TCP connect attempts (not connection success).\nconnect: [--duration-ms 0..600000] [--reader-delay-ms 0..1000 diagnostic]\nDefault observe; connect [--tui] [--enforce] [--deny IP PORT].\nconnect: [--scan-argv PID:START_TICKS] one explicit target-process snapshot; warning only.\nRuntime: policy [--allow-any-host] list | add IP PORT | remove IP PORT."
+                    "veil-warden [--object PATH] [--cgroup /slice/app.service] [--allow-any-host] [--log-format text|json] [--interval-ms 10..60000] [--samples N]\nStandalone --dry-run: in-memory TUI tutorial (no BPF, sockets, or real rules).\nOmitted --object auto-detects a non-symlink veil-warden-ebpf next to the binary or in ../lib/veil-warden/.\nDefault: egress SKB counter. Add connect for TCP connect attempts (not connection success).\nconnect: [--duration-ms 0..600000] [--reader-delay-ms 0..1000 diagnostic]\nDefault observe; connect [--tui] [--enforce] [--deny IP PORT] [--pin-dir /sys/fs/bpf/...].\nconnect: [--scan-argv PID:START_TICKS] one explicit target-process snapshot; warning only.\nRuntime: policy [--allow-any-host] list | add IP PORT | remove IP PORT | replace IP PORT [IP PORT ...]."
                 );
                 return Ok(None);
             }
@@ -143,11 +150,16 @@ fn parse_with_exe(
     {
         return Err("--samples is for the counter; duration/delay are for connect".into());
     }
-    if (tui || enforce || initial_rule.is_some() || scan_argv.is_some()) && mode != Mode::Connect {
+    if (tui || enforce || initial_rule.is_some() || pin_dir.is_some() || scan_argv.is_some())
+        && mode != Mode::Connect
+    {
         return Err("policy requires connect mode".into());
     }
     if initial_rule.is_some() && !enforce {
         return Err("--deny requires --enforce".into());
+    }
+    if pin_dir.is_some() && !enforce {
+        return Err("--pin-dir requires --enforce".into());
     }
     if allow_any_host && cgroup.is_none() {
         return Err("--allow-any-host requires an explicit --cgroup /slice/app.service".into());
@@ -167,6 +179,7 @@ fn parse_with_exe(
         tui,
         scan_argv,
         initial_rule,
+        pin_dir,
         cgroup: cgroup.unwrap_or_else(|| crate::scope::TEST_SCOPE.to_owned()),
         allow_any_host,
         log_format,
@@ -233,7 +246,23 @@ mod tests {
         let enforced = parse(args("connect --object bpf --enforce --deny ::1 443"))
             .unwrap()
             .unwrap();
-        assert!(enforced.enforce && enforced.initial_rule.is_some());
+        assert!(enforced.enforce && enforced.initial_rule.is_some() && enforced.pin_dir.is_none());
+        let pinned = parse(args(
+            "connect --object bpf --enforce --pin-dir /sys/fs/bpf/veil-warden-test",
+        ))
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            pinned.pin_dir.as_deref(),
+            Some(Path::new("/sys/fs/bpf/veil-warden-test"))
+        );
+        for bad in [
+            "connect --object bpf --pin-dir /sys/fs/bpf/veil-warden-test",
+            "connect --object bpf --enforce --pin-dir /tmp/not-bpf",
+            "--object bpf --pin-dir /sys/fs/bpf/veil-warden-test",
+        ] {
+            assert!(parse(args(bad)).is_err(), "{bad}");
+        }
     }
     #[test]
     fn finite_run_and_help() {
