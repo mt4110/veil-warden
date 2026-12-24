@@ -7,11 +7,16 @@ use crate::{
 use aya::{
     Ebpf,
     maps::{Array, HashMap, MapData, PerCpuArray, RingBuf},
-    programs::{CgroupAttachMode, CgroupSockAddr, links::FdLink},
+    programs::{
+        CgroupAttachMode, CgroupSockAddr,
+        links::{FdLink, PinnedLink},
+    },
 };
 use std::{
-    fs::File,
+    fs::{self, File},
     io::{self, Write},
+    os::unix::fs::DirBuilderExt,
+    path::Path,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -105,6 +110,58 @@ fn queue_event(
         Err(mpsc::error::TrySendError::Closed(_)) => Err("output worker stopped".into()),
     }
 }
+enum OwnedLink {
+    Unpinned(FdLink),
+    Pinned(PinnedLink),
+}
+
+impl OwnedLink {
+    fn detach_cleanly(self) {
+        match self {
+            Self::Unpinned(link) => drop(link),
+            Self::Pinned(pinned) => {
+                if let Ok(fd_link) = pinned.unpin() {
+                    drop(fd_link);
+                }
+            }
+        }
+    }
+}
+
+fn pin_links_with_handoff(
+    pin_dir: &Path,
+    link4: FdLink,
+    link6: FdLink,
+) -> Result<(OwnedLink, OwnedLink), Error> {
+    crate::scope::validate_pin_dir(pin_dir)?;
+    if let Ok(meta) = fs::symlink_metadata(pin_dir) {
+        if !meta.is_dir() || meta.is_symlink() {
+            return Err("pin-dir exists and is not a regular directory".into());
+        }
+    } else {
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(pin_dir)?;
+    }
+    let p4 = pin_dir.join("connect4");
+    let p6 = pin_dir.join("connect6");
+    // New FdLinks are ALREADY attached in kernel (ALLOW_MULTI), so removing stale
+    // pinned links from a prior SIGKILL'd process and pinning the new ones leaves
+    // zero unprotected window during monitor respawn.
+    let _ = fs::remove_file(&p4);
+    let _ = fs::remove_file(&p6);
+    let pinned4 = link4.pin(&p4)?;
+    let pinned6 = match link6.pin(&p6) {
+        Ok(p) => p,
+        Err(e) => {
+            let _ = pinned4.unpin();
+            return Err(e.into());
+        }
+    };
+    Ok((OwnedLink::Pinned(pinned4), OwnedLink::Pinned(pinned6)))
+}
+
 async fn observe(
     options: Options,
     stop: &AtomicBool,
@@ -131,15 +188,34 @@ async fn observe(
     let stats_map = StatsMap::try_from(bpf.take_map("STATS").ok_or("STATS missing")?)?;
     let mut ring = RingBuf::try_from(bpf.take_map("EVENTS").ok_or("EVENTS missing")?)?;
     let mut mode = Array::<_, u32>::try_from(bpf.take_map("MODE").ok_or("MODE missing")?)?;
+    let active_bank =
+        Array::<_, u32>::try_from(bpf.take_map("ACTIVE_BANK").ok_or("ACTIVE_BANK missing")?)?;
     let rules = HashMap::try_from(
         bpf.take_map("DENY_DESTINATIONS")
             .ok_or("DENY_DESTINATIONS missing")?,
     )?;
-    let mut policy =
-        crate::policy::control::Controller::new(rules, options.enforce, options.initial_rule)?;
+    let rules_alt = HashMap::try_from(
+        bpf.take_map("DENY_DESTINATIONS_ALT")
+            .ok_or("DENY_DESTINATIONS_ALT missing")?,
+    )?;
+    let mut policy = crate::policy::control::Controller::new(
+        rules,
+        rules_alt,
+        active_bank,
+        options.enforce,
+        options.initial_rule,
+    )?;
     mode.set(0, if options.enforce { ENFORCE } else { 0 }, 0)?;
-    let link4 = attach(&mut bpf, &cgroup, "monitor_connect4")?;
-    let link6 = attach(&mut bpf, &cgroup, "monitor_connect6")?;
+    let raw_link4 = attach(&mut bpf, &cgroup, "monitor_connect4")?;
+    let raw_link6 = attach(&mut bpf, &cgroup, "monitor_connect6")?;
+    let (link4, link6) = if let Some(ref pin_dir) = options.pin_dir {
+        pin_links_with_handoff(pin_dir, raw_link4, raw_link6)?
+    } else {
+        (
+            OwnedLink::Unpinned(raw_link4),
+            OwnedLink::Unpinned(raw_link6),
+        )
+    };
     let (tx, rx) = mpsc::channel(QUEUE_CAPACITY);
     let worker = if let Some(ui) = ui {
         let rows = ui.rows.clone();
@@ -210,9 +286,13 @@ async fn observe(
         }
         Ok(stats)
     }.await;
-    // Even a receive/output error or partial startup drops both owned links.
-    drop(link6);
-    drop(link4);
+    // On clean exit (including SIGTERM/SIGINT), detach and unpin both owned links.
+    // On SIGKILL, pinned links intentionally remain active in bpffs until replaced or unpinned.
+    link6.detach_cleanly();
+    link4.detach_cleanly();
+    if let Some(ref pin_dir) = options.pin_dir {
+        let _ = fs::remove_dir(pin_dir);
+    }
     let result = match result {
         Ok(mut stats) => {
             async {
