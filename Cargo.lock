@@ -1743,7 +1743,7 @@ dependencies = [
 
 [[package]]
 name = "veil-warden"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aya",
  "crossterm",
@@ -1757,11 +1757,11 @@ dependencies = [
 
 [[package]]
 name = "veil-warden-common"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "veil-warden-ebpf"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aya-ebpf",
  "veil-warden-common",
@@ -1785,7 +1785,7 @@ dependencies = [
 
 [[package]]
 name = "warden-vm-qa"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "libc",
  "serde_json",

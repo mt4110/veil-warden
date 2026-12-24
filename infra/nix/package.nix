@@ -33,7 +33,7 @@ let
   '';
   cli = pkgs.rustPlatform.buildRustPackage {
     pname = "veil-warden-cli";
-    version = "0.1.0";
+    version = "0.2.0";
     inherit src;
     cargoLock = lock;
     nativeBuildInputs = [ pkgs.pkg-config ];
@@ -63,7 +63,7 @@ let
   };
   bpf = pkgs.stdenv.mkDerivation {
     pname = "veil-warden-ebpf";
-    version = "0.1.0";
+    version = "0.2.0";
     inherit src;
     nativeBuildInputs = [
       bpfToolchain
@@ -93,7 +93,7 @@ let
     '';
   };
   bundle =
-    pkgs.runCommand "veil-warden-0.1.0"
+    pkgs.runCommand "veil-warden-0.2.0"
       {
         nativeBuildInputs = [
           pkgs.rustc
@@ -119,7 +119,7 @@ let
       '';
   vmQa = pkgs.rustPlatform.buildRustPackage {
     pname = "warden-vm-qa";
-    version = "0.1.0";
+    version = "0.2.0";
     inherit src;
     cargoLock = lock;
     cargoBuildFlags = [
