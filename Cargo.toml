@@ -1,6 +1,6 @@
 [workspace]
-members = ["tools/architecture-guard", "crates/veil-warden-common", "crates/veil-warden-ebpf", "crates/veil-warden"]
-default-members = ["tools/architecture-guard", "crates/veil-warden-common", "crates/veil-warden"]
+members = ["tools/architecture-guard", "tools/warden-vm-qa", "crates/veil-warden-common", "crates/veil-warden-ebpf", "crates/veil-warden"]
+default-members = ["tools/architecture-guard", "tools/warden-vm-qa", "crates/veil-warden-common", "crates/veil-warden"]
 resolver = "3"
 
 [workspace.package]

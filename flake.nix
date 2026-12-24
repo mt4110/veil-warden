@@ -31,7 +31,10 @@
         hostSystem:
         nixpkgs.lib.nixosSystem {
           system = "aarch64-linux";
-          specialArgs = { inherit sandbox; };
+          specialArgs = {
+            inherit sandbox;
+            wardenVmQa = self.packages.aarch64-linux.warden-vm-qa;
+          };
           modules = [
             ./infra/nixos/vm.nix
             { virtualisation.host.pkgs = nixpkgs.legacyPackages.${hostSystem}; }
@@ -133,7 +136,6 @@
             clippy
             markdownlint-cli2
             nixfmt
-            python3
             openssh
             jq
             git
@@ -169,7 +171,6 @@
         rustVersion = nixpkgs.legacyPackages.aarch64-darwin.rustc.version;
         nixVersion = nixpkgs.legacyPackages.aarch64-darwin.nix.version;
         bpfToolsVersion = guestPkgs.bpftools.version;
-        pythonVersion = guestPkgs.python3.version;
         markdownlintVersion = nixpkgs.legacyPackages.aarch64-darwin.markdownlint-cli2.version;
         qemuVersion = vm.config.virtualisation.qemu.package.version;
         inherit (sandbox.m0) mode attach_enabled scope;

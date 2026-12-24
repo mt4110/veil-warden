@@ -21,6 +21,7 @@ scp "${options[@]}" -P 32222 "$destination/source.tar.gz" "builder@127.0.0.1:m1-
 ssh "${options[@]}" -p 32222 builder@127.0.0.1 \
   "set -eu; mkdir -p '$remote'; tar -xzf 'm1-source-$revision.tar.gz' -C '$remote'; cd '$remote'; WARDEN_BUILD_OUTPUT='$remote/output' ./scripts/build-counter.sh"
 scp "${options[@]}" -P 32222 "builder@127.0.0.1:$remote/output/veil-warden" "$destination/"
+scp "${options[@]}" -P 32222 "builder@127.0.0.1:$remote/output/warden-vm-qa" "$destination/"
 scp "${options[@]}" -P 32222 "builder@127.0.0.1:$remote/output/veil-warden-ebpf" "$destination/"
 scp "${options[@]}" -P 32222 "builder@127.0.0.1:$remote/output/veil-warden-partial-fixture" "$destination/"
 printf '%s\n' "$destination" > "$state/m1/build-path"

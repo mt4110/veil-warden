@@ -36,6 +36,8 @@ nix --extra-experimental-features "nix-command flakes" develop "path:$PWD#bpf" -
   --bin veil-warden-partial-fixture --target bpfel-unknown-none -Z build-std=core --release
 nix --extra-experimental-features "nix-command flakes" develop "path:$PWD" --command cargo build --locked -p veil-warden \
   --bin veil-warden --target "$host_target" --release
+nix --extra-experimental-features "nix-command flakes" develop "path:$PWD" --command cargo build --locked -p warden-vm-qa \
+  --bin warden-vm-qa --target "$host_target" --release
 if [[ "$(source_identity)" != "$source_key" ]]; then
   echo 'Build inputs changed during compilation; refusing to publish artifacts.' >&2
   exit 1
@@ -43,6 +45,7 @@ fi
 output="${WARDEN_BUILD_OUTPUT:-$PWD/artifacts/build}"
 mkdir -p "$output"
 cp "$CARGO_TARGET_DIR/$host_target/release/veil-warden" "$output/"
+cp "$CARGO_TARGET_DIR/$host_target/release/warden-vm-qa" "$output/"
 cp "$CARGO_TARGET_DIR/bpfel-unknown-none/release/veil-warden-ebpf" "$output/"
 cp "$CARGO_TARGET_DIR/bpfel-unknown-none/release/veil-warden-partial-fixture" "$output/"
 printf '%s\n' "$CARGO_TARGET_DIR" > "$output/cargo-target-dir"

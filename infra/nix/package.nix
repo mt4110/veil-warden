@@ -117,9 +117,29 @@ let
         # A package check, not an attach test. All diagnostics bypass the loader.
         "$out/bin/veil-warden" diagnose --help >/dev/null
       '';
+  vmQa = pkgs.rustPlatform.buildRustPackage {
+    pname = "warden-vm-qa";
+    version = "0.1.0";
+    inherit src;
+    cargoLock = lock;
+    cargoBuildFlags = [
+      "-p"
+      "warden-vm-qa"
+      "--bin"
+      "warden-vm-qa"
+      "--locked"
+    ];
+    cargoTestFlags = [
+      "-p"
+      "warden-vm-qa"
+      "--locked"
+    ];
+    meta.mainProgram = "warden-vm-qa";
+  };
 in
 {
   warden-cli = cli;
   warden-ebpf = bpf;
+  warden-vm-qa = vmQa;
 }
 // lib.optionalAttrs pkgs.stdenv.isLinux { veil-warden = bundle; }

@@ -18,8 +18,10 @@ if [[ "$(uname -s)" == Darwin && "$(uname -m)" == arm64 ]]; then
     tools/host-cli/main.rs -o target/host-cli/veil-warden
   cargo build --locked -p veil-warden --bin veil-warden \
     --target aarch64-apple-darwin --target-dir "$PWD/target"
+  cargo build --locked -p warden-vm-qa --bin warden-vm-qa \
+    --target aarch64-apple-darwin --target-dir "$PWD/target"
   cp target/aarch64-apple-darwin/debug/veil-warden target/host-cli/veil-warden-preview
-  python3 tests/host/test_dry_run.py target/host-cli/veil-warden
+  ./target/aarch64-apple-darwin/debug/warden-vm-qa test-dry-run target/host-cli/veil-warden
   ./target/warden-qa/warden-qa test-diagnose target/host-cli/veil-warden-preview
 fi
 markdownlint-cli2
