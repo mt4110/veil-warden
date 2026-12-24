@@ -13,10 +13,10 @@ revision=$(date +%Y%m%dT%H%M%S)-$$
 remote="/home/warden/warden-m3a-$revision"
 "$repo/scripts/ssh-vm.sh" "mkdir -p '$remote'"
 scp "${options[@]}" -P 32223 "$build/veil-warden" "$build/veil-warden-ebpf" "$build/veil-warden-partial-fixture" \
-  "$repo/tests/vm/cases/connect_monitor.py" "$repo/tests/vm/cases/connect_policy.py" "$repo/tests/vm/cases/connect_demo.py" "warden@127.0.0.1:$remote/"
+  "$build/warden-vm-qa" "warden@127.0.0.1:$remote/"
 mkdir -p "$repo/artifacts/m3a"
 "$repo/scripts/ssh-vm.sh" \
-  "sudo python3 '$remote/connect_demo.py' '$remote/veil-warden' '$remote/veil-warden-ebpf'" \
+  "sudo '$remote/warden-vm-qa' connect-demo '$remote/veil-warden' '$remote/veil-warden-ebpf'" \
   > "$repo/artifacts/m3a/demo-$revision.json"
 cat "$repo/artifacts/m3a/demo-$revision.json"
 # SSH after all shutdown modes is itself a management-connection check.

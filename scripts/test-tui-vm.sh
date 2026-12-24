@@ -23,10 +23,10 @@ revision=$(date +%Y%m%dT%H%M%S)-$$
 remote="/home/warden/warden-m4-$revision"
 "$repo/scripts/ssh-vm.sh" "mkdir -p '$remote'"
 scp "${options[@]}" -P 32223 "$build/veil-warden" "$build/veil-warden-ebpf" "$build/veil-warden-partial-fixture" \
-  "$repo/tests/vm/cases/connect_monitor.py" "$repo/tests/vm/cases/connect_policy.py" "$repo/tests/vm/cases/tui_monitor.py" "$build/veil-warden-tests" "warden@127.0.0.1:$remote/"
+  "$build/warden-vm-qa" "$build/veil-warden-tests" "warden@127.0.0.1:$remote/"
 mkdir -p "$repo/artifacts/m4"
 "$repo/scripts/ssh-vm.sh" \
-  "sudo python3 '$remote/tui_monitor.py' '$remote/veil-warden' '$remote/veil-warden-ebpf' '$remote/veil-warden-partial-fixture' '$remote/veil-warden-tests'" \
+  "sudo '$remote/warden-vm-qa' tui-monitor '$remote/veil-warden' '$remote/veil-warden-ebpf' '$remote/veil-warden-partial-fixture' '$remote/veil-warden-tests'" \
   > "$repo/artifacts/m4/acceptance-$revision.json"
 cat "$repo/artifacts/m4/acceptance-$revision.json"
 # SSH after all shutdown modes is itself a management-connection check.

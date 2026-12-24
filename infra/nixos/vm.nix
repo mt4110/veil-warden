@@ -4,21 +4,23 @@
   pkgs,
   modulesPath,
   sandbox,
+  wardenVmQa,
   ...
 }:
 let
   policy = sandbox.m0;
   probe = pkgs.writeShellApplication {
     name = "warden-preflight";
-    runtimeInputs = with pkgs; [
-      bpftools
-      python3
-      systemd
-      util-linux
-      coreutils
-    ];
+    runtimeInputs =
+      (with pkgs; [
+        bpftools
+        systemd
+        util-linux
+        coreutils
+      ])
+      ++ [ wardenVmQa ];
     text = ''
-      exec python3 ${../../tests/vm/preflight.py}
+      exec warden-vm-qa vm-preflight
     '';
   };
 in
@@ -66,15 +68,16 @@ in
       TasksMax = 64;
     };
   };
-  environment.systemPackages = with pkgs; [
-    probe
-    bpftools
-    iproute2
-    python3
-    git
-    rustc
-    cargo
-  ];
+  environment.systemPackages =
+    (with pkgs; [
+      probe
+      bpftools
+      iproute2
+      git
+      rustc
+      cargo
+    ])
+    ++ [ wardenVmQa ];
   virtualisation = {
     cores = policy.cpus;
     memorySize = policy.memory_mib;
