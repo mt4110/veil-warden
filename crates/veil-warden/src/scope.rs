@@ -11,10 +11,15 @@ pub fn validate_pin_dir(path: &Path) -> Result<(), &'static str> {
     let Some(s) = path.to_str() else {
         return Err("pin-dir must be valid UTF-8");
     };
-    if !s.starts_with("/sys/fs/bpf/") || s.len() > 256 || s.ends_with('/') {
+    let Some(rest) = s.strip_prefix(BPFFS_ROOT) else {
+        return Err("pin-dir must be a non-root path under /sys/fs/bpf/");
+    };
+    let Some(rel) = rest.strip_prefix('/') else {
+        return Err("pin-dir must be a non-root path under /sys/fs/bpf/");
+    };
+    if s.len() > 256 || s.ends_with('/') {
         return Err("pin-dir must be a non-root path under /sys/fs/bpf/");
     }
-    let rel = &s["/sys/fs/bpf/".len()..];
     if rel.is_empty()
         || rel.split('/').any(|c| {
             c.is_empty()
