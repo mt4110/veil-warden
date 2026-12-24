@@ -22,6 +22,7 @@ pub struct Options {
     pub scan_argv: Option<crate::scan::Target>,
     pub initial_rule: Option<veil_warden_common::RuleKey>,
     pub pin_dir: Option<PathBuf>,
+    pub keep_pinned_on_exit: bool,
     pub cgroup: String,
     pub allow_any_host: bool,
     pub log_format: LogFormat,
@@ -81,6 +82,7 @@ fn parse_with_exe(
     let mut scan_argv = None;
     let mut initial_rule = None;
     let mut pin_dir = None;
+    let mut keep_pinned_on_exit = false;
     let mut cgroup = None;
     let mut allow_any_host = false;
     let mut log_format = None;
@@ -121,6 +123,7 @@ fn parse_with_exe(
                 crate::scope::validate_pin_dir(&value)?;
                 pin_dir = Some(value);
             }
+            "--keep-pinned-on-exit" => keep_pinned_on_exit = true,
             "connect" if mode == Mode::Counter => mode = Mode::Connect,
             "--duration-ms" => duration = args.next().ok_or("missing duration")?.parse()?,
             "--reader-delay-ms" => {
@@ -129,7 +132,7 @@ fn parse_with_exe(
             "--help" | "-h" => {
                 println!("Read-only preflight / 読み取り専用診断: veil-warden diagnose --help");
                 println!(
-                    "veil-warden [--object PATH] [--cgroup /slice/app.service] [--allow-any-host] [--log-format text|json] [--interval-ms 10..60000] [--samples N]\nStandalone --dry-run: in-memory TUI tutorial (no BPF, sockets, or real rules).\nOmitted --object auto-detects a non-symlink veil-warden-ebpf next to the binary or in ../lib/veil-warden/.\nDefault: egress SKB counter. Add connect for TCP connect attempts (not connection success).\nconnect: [--duration-ms 0..600000] [--reader-delay-ms 0..1000 diagnostic]\nDefault observe; connect [--tui] [--enforce] [--deny IP PORT] [--pin-dir /sys/fs/bpf/...].\nconnect: [--scan-argv PID:START_TICKS] one explicit target-process snapshot; warning only.\nRuntime: policy [--allow-any-host] list | add IP PORT | remove IP PORT | replace IP PORT [IP PORT ...]."
+                    "veil-warden [--object PATH] [--cgroup /slice/app.service] [--allow-any-host] [--log-format text|json] [--interval-ms 10..60000] [--samples N]\nStandalone --dry-run: in-memory TUI tutorial (no BPF, sockets, or real rules).\nOmitted --object auto-detects a non-symlink veil-warden-ebpf next to the binary or in ../lib/veil-warden/.\nDefault: egress SKB counter. Add connect for TCP connect attempts (not connection success).\nconnect: [--duration-ms 0..600000] [--reader-delay-ms 0..1000 diagnostic]\nDefault observe; connect [--tui] [--enforce] [--deny IP PORT] [--pin-dir /sys/fs/bpf/... [--keep-pinned-on-exit]].\nconnect: [--scan-argv PID:START_TICKS] one explicit target-process snapshot; warning only.\nRuntime: policy [--allow-any-host] list | add IP PORT | remove IP PORT | replace IP PORT [IP PORT ...]."
                 );
                 return Ok(None);
             }
@@ -150,7 +153,12 @@ fn parse_with_exe(
     {
         return Err("--samples is for the counter; duration/delay are for connect".into());
     }
-    if (tui || enforce || initial_rule.is_some() || pin_dir.is_some() || scan_argv.is_some())
+    if (tui
+        || enforce
+        || initial_rule.is_some()
+        || pin_dir.is_some()
+        || keep_pinned_on_exit
+        || scan_argv.is_some())
         && mode != Mode::Connect
     {
         return Err("policy requires connect mode".into());
@@ -160,6 +168,9 @@ fn parse_with_exe(
     }
     if pin_dir.is_some() && !enforce {
         return Err("--pin-dir requires --enforce".into());
+    }
+    if keep_pinned_on_exit && pin_dir.is_none() {
+        return Err("--keep-pinned-on-exit requires --pin-dir".into());
     }
     if allow_any_host && cgroup.is_none() {
         return Err("--allow-any-host requires an explicit --cgroup /slice/app.service".into());
@@ -180,6 +191,7 @@ fn parse_with_exe(
         scan_argv,
         initial_rule,
         pin_dir,
+        keep_pinned_on_exit,
         cgroup: cgroup.unwrap_or_else(|| crate::scope::TEST_SCOPE.to_owned()),
         allow_any_host,
         log_format,
@@ -256,10 +268,19 @@ mod tests {
             pinned.pin_dir.as_deref(),
             Some(Path::new("/sys/fs/bpf/veil-warden-test"))
         );
+        assert!(!pinned.keep_pinned_on_exit);
+        let pinned_keep = parse(args(
+            "connect --object bpf --enforce --pin-dir /sys/fs/bpf/veil-warden-test --keep-pinned-on-exit",
+        ))
+        .unwrap()
+        .unwrap();
+        assert!(pinned_keep.keep_pinned_on_exit);
         for bad in [
             "connect --object bpf --pin-dir /sys/fs/bpf/veil-warden-test",
             "connect --object bpf --enforce --pin-dir /tmp/not-bpf",
+            "connect --object bpf --enforce --keep-pinned-on-exit",
             "--object bpf --pin-dir /sys/fs/bpf/veil-warden-test",
+            "--object bpf --keep-pinned-on-exit",
         ] {
             assert!(parse(args(bad)).is_err(), "{bad}");
         }

@@ -124,7 +124,7 @@ pub mod control {
         fn clear_bank(map: &mut HashMap<MapData, RuleKey, u32>) -> Result<(), Error> {
             let keys: Vec<RuleKey> = map.keys().collect::<Result<Vec<_>, _>>()?;
             for k in keys {
-                let _ = map.remove(&k);
+                map.remove(&k)?;
             }
             Ok(())
         }
@@ -166,11 +166,12 @@ pub mod control {
             }
             // Atomic kernel bank switch: every concurrent connect() observes either
             // the complete previous table or the complete replacement table.
+            // Keep the previous bank populated until the next replace() clears it
+            // so any in-flight eBPF lookup that read the previous bank index finishes
+            // with an intact table (full inter-replace grace period).
             self.active_bank_map.set(0, next_bank as u32, 0)?;
-            let prev_bank = self.active_bank;
             self.active_bank = next_bank;
             self.next_id = next_id;
-            Self::clear_bank(&mut self.banks[prev_bank])?;
             Ok(assigned)
         }
         pub(crate) fn rules(&self) -> Result<Vec<(RuleKey, u32)>, Error> {
