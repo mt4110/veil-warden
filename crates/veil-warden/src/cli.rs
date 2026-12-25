@@ -21,6 +21,7 @@ pub struct Options {
     pub tui: bool,
     pub scan_argv: Option<crate::scan::Target>,
     pub initial_rule: Option<veil_warden_common::RuleKey>,
+    pub initial_udp_rules: Vec<veil_warden_common::RuleKey>,
     pub pin_dir: Option<PathBuf>,
     pub keep_pinned_on_exit: bool,
     pub cgroup: String,
@@ -81,6 +82,7 @@ fn parse_with_exe(
     let mut tui = false;
     let mut scan_argv = None;
     let mut initial_rule = None;
+    let mut initial_udp_rules: Vec<veil_warden_common::RuleKey> = Vec::new();
     let mut pin_dir = None;
     let mut keep_pinned_on_exit = false;
     let mut cgroup = None;
@@ -117,6 +119,18 @@ fn parse_with_exe(
                 let ip = args.next().ok_or("missing deny IP")?;
                 let port = args.next().ok_or("missing deny port")?;
                 initial_rule = Some(crate::policy::key(&ip, &port)?);
+            }
+            "--deny-udp" => {
+                let ip = args.next().ok_or("missing deny-udp IP")?;
+                let port = args.next().ok_or("missing deny-udp port")?;
+                let k = crate::policy::key_with_protocol(&ip, &port, veil_warden_common::UDP)?;
+                if initial_udp_rules.contains(&k) {
+                    return Err("duplicate --deny-udp rule".into());
+                }
+                if initial_udp_rules.len() >= veil_warden_common::POLICY_CAPACITY as usize {
+                    return Err("too many --deny-udp rules (max 16)".into());
+                }
+                initial_udp_rules.push(k);
             }
             "--pin-dir" if pin_dir.is_none() => {
                 let value = PathBuf::from(args.next().ok_or("missing pin-dir path")?);
@@ -156,6 +170,7 @@ fn parse_with_exe(
     if (tui
         || enforce
         || initial_rule.is_some()
+        || !initial_udp_rules.is_empty()
         || pin_dir.is_some()
         || keep_pinned_on_exit
         || scan_argv.is_some())
@@ -163,8 +178,13 @@ fn parse_with_exe(
     {
         return Err("policy requires connect mode".into());
     }
-    if initial_rule.is_some() && !enforce {
-        return Err("--deny requires --enforce".into());
+    if (initial_rule.is_some() || !initial_udp_rules.is_empty()) && !enforce {
+        return Err("--deny / --deny-udp requires --enforce".into());
+    }
+    if usize::from(initial_rule.is_some()) + initial_udp_rules.len()
+        > veil_warden_common::POLICY_CAPACITY as usize
+    {
+        return Err("initial deny rules exceed capacity (max 16)".into());
     }
     if pin_dir.is_some() && !enforce {
         return Err("--pin-dir requires --enforce".into());
@@ -190,6 +210,7 @@ fn parse_with_exe(
         tui,
         scan_argv,
         initial_rule,
+        initial_udp_rules,
         pin_dir,
         keep_pinned_on_exit,
         cgroup: cgroup.unwrap_or_else(|| crate::scope::TEST_SCOPE.to_owned()),
@@ -259,6 +280,19 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(enforced.enforce && enforced.initial_rule.is_some() && enforced.pin_dir.is_none());
+        let enforced_udp = parse(args(
+            "connect --object bpf --enforce --deny ::1 443 --deny-udp 127.0.0.1 443 --deny-udp 127.0.0.1 53",
+        ))
+        .unwrap()
+        .unwrap();
+        assert_eq!(enforced_udp.initial_udp_rules.len(), 2);
+        assert!(parse(args("connect --object bpf --deny-udp 127.0.0.1 443")).is_err());
+        assert!(
+            parse(args(
+                "connect --object bpf --enforce --deny-udp 127.0.0.1 443 --deny-udp 127.0.0.1 443"
+            ))
+            .is_err()
+        );
         let pinned = parse(args(
             "connect --object bpf --enforce --pin-dir /sys/fs/bpf/veil-warden-test",
         ))

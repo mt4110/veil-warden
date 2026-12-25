@@ -30,12 +30,16 @@ fn increment(index: u32) {
     }
 }
 #[inline(always)]
-fn decide(ctx: &SockAddrContext, family: u8) -> i32 {
-    // SAFETY: connect hooks supply a valid bpf_sock_addr context; only read fields.
+fn decide(ctx: &SockAddrContext, family: u8, hook: u8) -> i32 {
+    // SAFETY: connect/sendmsg hooks supply a valid bpf_sock_addr context; only read fields.
     let protocol = unsafe { (*ctx.sock_addr).protocol };
-    if protocol != u32::from(TCP) {
+    let proto = if protocol == u32::from(TCP) {
+        TCP
+    } else if protocol == u32::from(UDP) {
+        UDP
+    } else {
         return ALLOW;
-    }
+    };
     increment(STAT_ATTEMPTS);
     let mut address = [0; 16];
     // Context address fields contain network bytes stored in native integers.
@@ -57,7 +61,7 @@ fn decide(ctx: &SockAddrContext, family: u8) -> i32 {
         }
     }
     let port = u16::from_be(unsafe { (*ctx.sock_addr).user_port } as u16);
-    let key = rule_key(address, family, port, TCP);
+    let key = rule_key(address, family, port, proto);
     let mode = MODE.get(0).copied().unwrap_or(0);
     // SAFETY: copy the map value immediately; no reference escapes this lookup.
     // Double-buffered bank selection allows atomic policy replacement without an
@@ -72,7 +76,7 @@ fn decide(ctx: &SockAddrContext, family: u8) -> i32 {
     } else {
         0
     };
-    let decision = verdict(mode, TCP, policy_id);
+    let decision = verdict(mode, proto, policy_id);
     if decision == DENY {
         increment(STAT_DENIED);
     }
@@ -90,13 +94,13 @@ fn decide(ctx: &SockAddrContext, family: u8) -> i32 {
         port,
         abi_version: ABI_VERSION,
         family,
-        protocol: TCP,
+        protocol: proto,
         action: if decision == DENY {
             ACTION_DENIED
         } else {
             ACTION_ALLOWED
         },
-        hook: family,
+        hook,
         policy_id,
         reserved: 0,
     });
@@ -106,10 +110,20 @@ fn decide(ctx: &SockAddrContext, family: u8) -> i32 {
 }
 #[cgroup_sock_addr(connect4)]
 pub fn monitor_connect4(ctx: SockAddrContext) -> i32 {
-    decide(&ctx, 4)
+    decide(&ctx, 4, HOOK_CONNECT4)
 }
 #[cfg(not(feature = "partial-fixture"))]
 #[cgroup_sock_addr(connect6)]
 pub fn monitor_connect6(ctx: SockAddrContext) -> i32 {
-    decide(&ctx, 6)
+    decide(&ctx, 6, HOOK_CONNECT6)
+}
+#[cfg(not(feature = "partial-fixture"))]
+#[cgroup_sock_addr(sendmsg4)]
+pub fn monitor_sendmsg4(ctx: SockAddrContext) -> i32 {
+    decide(&ctx, 4, HOOK_SENDMSG4)
+}
+#[cfg(not(feature = "partial-fixture"))]
+#[cgroup_sock_addr(sendmsg6)]
+pub fn monitor_sendmsg6(ctx: SockAddrContext) -> i32 {
+    decide(&ctx, 6, HOOK_SENDMSG6)
 }

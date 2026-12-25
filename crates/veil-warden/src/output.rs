@@ -155,9 +155,14 @@ pub fn format_event(format: LogFormat, e: &ConnectEvent, comm: &str, comm_status
     } else {
         "allow"
     };
+    let protocol = if e.protocol == veil_warden_common::UDP {
+        "udp"
+    } else {
+        "tcp"
+    };
     match format {
         LogFormat::Text => format!(
-            "attempt family={} tgid={} tid={} cgroup={} timestamp_ns={} destination={} protocol=tcp decision={} policy_id={} connection_result=unknown comm={} comm_status={}",
+            "attempt family={} tgid={} tid={} cgroup={} timestamp_ns={} destination={} protocol={protocol} decision={} policy_id={} connection_result=unknown comm={} comm_status={}",
             e.family,
             e.tgid,
             e.tid,
@@ -170,7 +175,7 @@ pub fn format_event(format: LogFormat, e: &ConnectEvent, comm: &str, comm_status
             comm_status
         ),
         LogFormat::Json => format!(
-            "{{\"schema_version\":\"{JSON_SCHEMA_VERSION}\",\"event_type\":\"attempt\",\"family\":{},\"tgid\":{},\"tid\":{},\"cgroup_id\":{},\"timestamp_ns\":{},\"destination\":\"{}\",\"protocol\":\"tcp\",\"decision\":\"{decision}\",\"policy_id\":{},\"connection_result\":\"unknown\",\"comm\":\"{}\",\"comm_status\":\"{}\"}}",
+            "{{\"schema_version\":\"{JSON_SCHEMA_VERSION}\",\"event_type\":\"attempt\",\"family\":{},\"tgid\":{},\"tid\":{},\"cgroup_id\":{},\"timestamp_ns\":{},\"destination\":\"{}\",\"protocol\":\"{protocol}\",\"decision\":\"{decision}\",\"policy_id\":{},\"connection_result\":\"unknown\",\"comm\":\"{}\",\"comm_status\":\"{}\"}}",
             e.family,
             e.tgid,
             e.tid,
