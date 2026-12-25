@@ -256,7 +256,7 @@ pub fn draw(frame: &mut Frame, state: &State, ui_dropped: u64) {
     let scope = if state.dry_run {
         "架空のLinuxサービス | n: 選択した宛先へ再試行（模擬）".to_owned()
     } else {
-        format!("対象: {} | 新規TCP接続 | 既存接続は継続", state.scope)
+        format!("対象: {} | 新規TCP/UDP通信 | 既存接続は継続", state.scope)
     };
     frame.render_widget(
         Paragraph::new(format!("veil-warden  {mode}  {loading}\n{scope}{scan}"))
@@ -281,7 +281,11 @@ pub fn draw(frame: &mut Frame, state: &State, ui_dropped: u64) {
                 "許可 / ALLOW".to_owned()
             },
             format!("{} {} ({})", e.tgid, r.comm, r.comm_status),
-            policy::destination(&key),
+            format!(
+                "{} {}",
+                policy::destination(&key),
+                policy::protocol_label(&key)
+            ),
         ])
     });
     let mut selected = TableState::default();
@@ -302,7 +306,7 @@ pub fn draw(frame: &mut Frame, state: &State, ui_dropped: u64) {
                 Constraint::Min(15),
             ],
         )
-        .header(Row::new(["判定", "PID / 名前", "宛先TCP"]))
+        .header(Row::new(["判定", "PID / 名前", "宛先 (TCP/UDP)"]))
         .block(
             Block::default()
                 .borders(Borders::ALL)
@@ -324,12 +328,18 @@ pub fn draw(frame: &mut Frame, state: &State, ui_dropped: u64) {
             panes[0].width.saturating_sub(2),
             panes[0].height.saturating_sub(3),
         );
-        frame.render_widget(Paragraph::new("専用cgroup内の新規TCP接続を待っています。\nMacの通信は対象外です。\n操作体験: veil-warden tui --dry-run").wrap(Wrap { trim: false }), inner);
+        frame.render_widget(Paragraph::new("専用cgroup内の新規TCP/UDP通信を待っています。\nMacの通信は対象外です。\n操作体験: veil-warden tui --dry-run").wrap(Wrap { trim: false }), inner);
     }
-    let rows =
-        state.backend.rules.iter().map(|(key, id)| {
-            Row::new([id.to_string(), format!("{} TCP", policy::destination(key))])
-        });
+    let rows = state.backend.rules.iter().map(|(key, id)| {
+        Row::new([
+            id.to_string(),
+            format!(
+                "{} {}",
+                policy::destination(key),
+                policy::protocol_label(key)
+            ),
+        ])
+    });
     let mut selected = TableState::default();
     if !state.backend.rules.is_empty() {
         selected.select(Some(state.rule_index));
@@ -362,8 +372,9 @@ pub fn draw(frame: &mut Frame, state: &State, ui_dropped: u64) {
             Command::Remove(k) => ("解除する", k),
         };
         format!(
-            "確認: {} TCPを{op} | Enter: 実行 / Esc: 取消",
-            policy::destination(&key)
+            "確認: {} {}を{op} | Enter: 実行 / Esc: 取消",
+            policy::destination(&key),
+            policy::protocol_label(&key)
         )
     } else {
         state.status.clone()
@@ -692,5 +703,57 @@ mod tests {
             .resize(ratatui::layout::Rect::new(0, 0, 40, 10))
             .unwrap();
         terminal.draw(|f| draw(f, &s, 0)).unwrap();
+    }
+
+    #[test]
+    fn tui_displays_actual_protocol_for_tcp_and_udp_rows_rules_and_confirmation() {
+        let mut s = State::new(true);
+        let tcp_key = rule_key(
+            [127, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            4,
+            443,
+            6,
+        );
+        let udp_key = rule_key(
+            [127, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            4,
+            443,
+            veil_warden_common::UDP,
+        );
+        s.update(BackendState {
+            ready: true,
+            rules: vec![(tcp_key, 1), (udp_key, 2)],
+            ..Default::default()
+        });
+        let mut tcp_ev = event(443);
+        tcp_ev.event.family = 4;
+        tcp_ev.event.address[..4].copy_from_slice(&[127, 0, 0, 1]);
+        tcp_ev.event.protocol = veil_warden_common::TCP;
+        tcp_ev.event.hook = veil_warden_common::HOOK_CONNECT4;
+        let mut udp_ev = tcp_ev.clone();
+        udp_ev.event.protocol = veil_warden_common::UDP;
+        udp_ev.event.hook = veil_warden_common::HOOK_SENDMSG4;
+
+        s.push(tcp_ev);
+        s.push(udp_ev);
+        // Latest pushed row (index 0) is UDP; prepare confirmation on it.
+        s.prepare(false);
+
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(140, 30)).unwrap();
+        terminal.draw(|f| draw(f, &s, 0)).unwrap();
+        let text: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        let compact = text.replace(' ', "");
+        assert!(text.contains("127.0.0.1:443 UDP"));
+        assert!(text.contains("127.0.0.1:443 TCP"));
+        assert!(compact.contains("確認:127.0.0.1:443UDPを拒否する"));
+        assert!(!compact.contains("確認:127.0.0.1:443TCPを拒否する"));
+        assert_eq!(s.confirm(), Some(Command::Add(udp_key)));
     }
 }

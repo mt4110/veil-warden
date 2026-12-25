@@ -316,8 +316,8 @@ async fn observe(
                         if commands.is_closed(){return Err::<Snapshot,Error>("TUI input stopped".into());}
                         if let Ok(command)=commands.try_recv() {
                             let result=match command {
-                                crate::tui::Command::Add(key)=>policy.add(key).map(|id|format!("拒否 ID={id} {} TCP",crate::policy::destination(&key))),
-                                crate::tui::Command::Remove(key)=>policy.remove(key).map(|()|format!("解除 {} TCP",crate::policy::destination(&key))),
+                                crate::tui::Command::Add(key)=>policy.add(key).map(|id|format!("拒否 ID={id} {} {}",crate::policy::destination(&key),crate::policy::protocol_label(&key))),
+                                crate::tui::Command::Remove(key)=>policy.remove(key).map(|()|format!("解除 {} {}",crate::policy::destination(&key),crate::policy::protocol_label(&key))),
                             };
                             let reply=result.map_err(|e|format!("{e:?}"));
                             let rules=policy.rules()?;ui.state(|s|{s.reply=Some(reply);s.rules=rules;})?;

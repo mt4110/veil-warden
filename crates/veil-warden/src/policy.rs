@@ -11,6 +11,9 @@ pub fn parse_protocol(proto: &str) -> Result<u8, Box<dyn std::error::Error>> {
 pub fn protocol_name(k: &RuleKey) -> &'static str {
     if k[19] == UDP { "udp" } else { "tcp" }
 }
+pub fn protocol_label(k: &RuleKey) -> &'static str {
+    if k[19] == UDP { "UDP" } else { "TCP" }
+}
 pub fn key(ip: &str, port: &str) -> Result<RuleKey, Box<dyn std::error::Error>> {
     key_with_protocol(ip, port, TCP)
 }
