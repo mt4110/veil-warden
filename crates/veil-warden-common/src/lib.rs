@@ -10,9 +10,12 @@ pub const ALLOW: i32 = 1;
 pub const ABI_VERSION: u16 = 2;
 pub const EVENT_SIZE: usize = 56;
 pub const TCP: u8 = 6;
+pub const UDP: u8 = 17;
 pub const ACTION_ALLOWED: u8 = 0;
 pub const HOOK_CONNECT4: u8 = 4;
 pub const HOOK_CONNECT6: u8 = 6;
+pub const HOOK_SENDMSG4: u8 = 14;
+pub const HOOK_SENDMSG6: u8 = 16;
 pub const RING_BYTES: u32 = 16 * 1024;
 pub const STAT_ATTEMPTS: u32 = 0;
 pub const STAT_EMITTED: u32 = 1;
@@ -92,9 +95,9 @@ pub fn rule_key(mut address: [u8; 16], mut family: u8, port: u16, protocol: u8) 
     key[19] = protocol;
     key
 }
-/// Observe, unmatched destinations, and non-TCP traffic always pass.
+/// Observe, unmatched destinations, and non-TCP/UDP traffic always pass.
 pub fn verdict(mode: u32, protocol: u8, policy_id: u32) -> i32 {
-    if mode == ENFORCE && protocol == TCP && policy_id != 0 {
+    if mode == ENFORCE && (protocol == TCP || protocol == UDP) && policy_id != 0 {
         DENY
     } else {
         ALLOW
@@ -110,20 +113,21 @@ mod policy_tests {
         let k = rule_key(a, 4, 443, TCP);
         assert_eq!(&k[16..], &[187, 1, 4, 6]);
         assert_ne!(k, rule_key(a, 4, 444, TCP));
-        assert_ne!(k, rule_key(a, 4, 443, 17));
+        assert_ne!(k, rule_key(a, 4, 443, UDP));
         let mut mapped = [0; 16];
         mapped[10..12].copy_from_slice(&[255; 2]);
         mapped[12..].copy_from_slice(&a[..4]);
         assert_eq!(k, rule_key(mapped, 6, 443, TCP));
+        assert_eq!(rule_key(a, 4, 443, UDP), rule_key(mapped, 6, 443, UDP));
     }
     #[test]
-    fn only_explicit_enforce_tcp_match_denies() {
+    fn only_explicit_enforce_tcp_or_udp_match_denies() {
         for mode in [0, 1, 2] {
-            for protocol in [6, 17] {
+            for protocol in [1, TCP, UDP] {
                 for id in [0, 1] {
                     assert_eq!(
                         verdict(mode, protocol, id),
-                        if mode == 1 && protocol == 6 && id == 1 {
+                        if mode == 1 && (protocol == TCP || protocol == UDP) && id == 1 {
                             DENY
                         } else {
                             ALLOW

@@ -133,36 +133,41 @@ impl OwnedLink {
 
 fn pin_links_with_handoff(
     pin_dir: &Path,
-    link4: FdLink,
-    link6: FdLink,
-) -> Result<(OwnedLink, OwnedLink), Error> {
+    links: [(&str, FdLink); 4],
+) -> Result<[OwnedLink; 4], Error> {
     let _dir_fd = crate::scope::open_or_create_pin_dir(pin_dir)?;
     let pid = std::process::id();
     // Linux bpffs rejects '.' in pinned object names with EPERM (kernel/bpf/inode.c),
     // so use '_' as the generation separator.
-    let name4 = format!("connect4_{pid}");
-    let name6 = format!("connect6_{pid}");
-    let p4 = pin_dir.join(&name4);
-    let p6 = pin_dir.join(&name6);
+    let mut pinned: Vec<(std::path::PathBuf, PinnedLink)> = Vec::with_capacity(4);
+    let mut current_names: Vec<String> = Vec::with_capacity(4);
 
-    // Pin the new (already attached, ALLOW_MULTI) links to generation-specific
-    // names BEFORE removing any stale pins from a previous instance. If either
-    // pin fails, old pinned links remain untouched and enforcing in the kernel.
-    let pinned4 = link4.pin(&p4)?;
-    let pinned6 = match link6.pin(&p6) {
-        Ok(p) => p,
-        Err(e) => {
-            if let Err(unpin_err) = pinned4.unpin() {
-                eprintln!(
-                    "veil-warden: rollback unpin failed for {}: {unpin_err}",
-                    p4.display()
-                );
+    // Pin all new (already attached, ALLOW_MULTI) links to generation-specific
+    // names BEFORE removing any stale pins from a previous instance. If any
+    // pin fails, roll back newly pinned links so prior pinned links remain active.
+    for (prefix, link) in links {
+        let name = format!("{prefix}_{pid}");
+        let path = pin_dir.join(&name);
+        match link.pin(&path) {
+            Ok(p) => {
+                pinned.push((path, p));
+                current_names.push(name);
             }
-            return Err(e.into());
+            Err(e) => {
+                for (rollback_path, p) in pinned {
+                    if let Err(unpin_err) = p.unpin() {
+                        eprintln!(
+                            "veil-warden: rollback unpin failed for {}: {unpin_err}",
+                            rollback_path.display()
+                        );
+                    }
+                }
+                return Err(e.into());
+            }
         }
-    };
+    }
 
-    // Both new links are now attached AND pinned; safely retire stale pins
+    // All new links are now attached AND pinned; safely retire stale pins
     // left behind by a prior SIGKILL'd or --keep-pinned-on-exit instance.
     if let Ok(entries) = fs::read_dir(pin_dir) {
         for entry in entries.flatten() {
@@ -170,13 +175,13 @@ fn pin_links_with_handoff(
             let Some(s) = fname.to_str() else {
                 continue;
             };
-            let is_stale_pin = (s == "connect4"
-                || s == "connect6"
-                || s.starts_with("connect4_")
-                || s.starts_with("connect6_"))
-                && s != name4
-                && s != name6;
-            if is_stale_pin && let Err(err) = fs::remove_file(entry.path()) {
+            let is_known_prefix = ["connect4", "connect6", "sendmsg4", "sendmsg6"]
+                .iter()
+                .any(|p| s == *p || s.starts_with(&format!("{p}_")));
+            if is_known_prefix
+                && !current_names.iter().any(|cur| cur == s)
+                && let Err(err) = fs::remove_file(entry.path())
+            {
                 eprintln!(
                     "veil-warden: failed to remove stale pin {}: {err}",
                     entry.path().display()
@@ -184,7 +189,13 @@ fn pin_links_with_handoff(
             }
         }
     }
-    Ok((OwnedLink::Pinned(pinned4), OwnedLink::Pinned(pinned6)))
+    let mut iter = pinned.into_iter().map(|(_, p)| OwnedLink::Pinned(p));
+    Ok([
+        iter.next().unwrap(),
+        iter.next().unwrap(),
+        iter.next().unwrap(),
+        iter.next().unwrap(),
+    ])
 }
 
 async fn observe(
@@ -223,23 +234,40 @@ async fn observe(
         bpf.take_map("DENY_DESTINATIONS_ALT")
             .ok_or("DENY_DESTINATIONS_ALT missing")?,
     )?;
+    let mut initial_rules = Vec::new();
+    if let Some(k) = options.initial_rule {
+        initial_rules.push(k);
+    }
+    initial_rules.extend(options.initial_udp_rules.iter().copied());
     let mut policy = crate::policy::control::Controller::new(
         rules,
         rules_alt,
         active_bank,
         options.enforce,
-        options.initial_rule,
+        initial_rules,
     )?;
     mode.set(0, if options.enforce { ENFORCE } else { 0 }, 0)?;
     let raw_link4 = attach(&mut bpf, &cgroup, "monitor_connect4")?;
     let raw_link6 = attach(&mut bpf, &cgroup, "monitor_connect6")?;
-    let (link4, link6) = if let Some(ref pin_dir) = options.pin_dir {
-        pin_links_with_handoff(pin_dir, raw_link4, raw_link6)?
+    let raw_send4 = attach(&mut bpf, &cgroup, "monitor_sendmsg4")?;
+    let raw_send6 = attach(&mut bpf, &cgroup, "monitor_sendmsg6")?;
+    let links = if let Some(ref pin_dir) = options.pin_dir {
+        pin_links_with_handoff(
+            pin_dir,
+            [
+                ("connect4", raw_link4),
+                ("connect6", raw_link6),
+                ("sendmsg4", raw_send4),
+                ("sendmsg6", raw_send6),
+            ],
+        )?
     } else {
-        (
+        [
             OwnedLink::Unpinned(raw_link4),
             OwnedLink::Unpinned(raw_link6),
-        )
+            OwnedLink::Unpinned(raw_send4),
+            OwnedLink::Unpinned(raw_send6),
+        ]
     };
     let (tx, rx) = mpsc::channel(QUEUE_CAPACITY);
     let worker = if let Some(ui) = ui {
@@ -263,7 +291,7 @@ async fn observe(
                 options.log_format,
                 "connect",
                 &options.cgroup,
-                2,
+                4,
                 "attempt_only",
                 if options.enforce { "enforce" } else { "observe" },
                 options.allow_any_host,
@@ -288,8 +316,8 @@ async fn observe(
                         if commands.is_closed(){return Err::<Snapshot,Error>("TUI input stopped".into());}
                         if let Ok(command)=commands.try_recv() {
                             let result=match command {
-                                crate::tui::Command::Add(key)=>policy.add(key).map(|id|format!("拒否 ID={id} {} TCP",crate::policy::destination(&key))),
-                                crate::tui::Command::Remove(key)=>policy.remove(key).map(|()|format!("解除 {} TCP",crate::policy::destination(&key))),
+                                crate::tui::Command::Add(key)=>policy.add(key).map(|id|format!("拒否 ID={id} {} {}",crate::policy::destination(&key),crate::policy::protocol_label(&key))),
+                                crate::tui::Command::Remove(key)=>policy.remove(key).map(|()|format!("解除 {} {}",crate::policy::destination(&key),crate::policy::protocol_label(&key))),
                             };
                             let reply=result.map_err(|e|format!("{e:?}"));
                             let rules=policy.rules()?;ui.state(|s|{s.reply=Some(reply);s.rules=rules;})?;
@@ -311,11 +339,12 @@ async fn observe(
         }
         Ok(stats)
     }.await;
-    // On clean exit (SIGTERM/SIGINT/duration), detach and unpin both owned links
+    // On clean exit (SIGTERM/SIGINT/duration), detach and unpin all owned links
     // unless --keep-pinned-on-exit was explicitly requested for zero-downtime restart.
     // On SIGKILL, pinned links always remain active in bpffs until replaced or unpinned.
-    link6.finish(options.keep_pinned_on_exit);
-    link4.finish(options.keep_pinned_on_exit);
+    for link in links.into_iter().rev() {
+        link.finish(options.keep_pinned_on_exit);
+    }
     if !options.keep_pinned_on_exit
         && let Some(ref pin_dir) = options.pin_dir
         && let Err(err) = fs::remove_dir(pin_dir)

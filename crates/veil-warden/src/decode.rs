@@ -32,9 +32,12 @@ pub fn decode(bytes: &[u8]) -> Result<ConnectEvent, DecodeError> {
     if event.abi_version != ABI_VERSION {
         return Err(DecodeError::Version);
     }
-    if !matches!(event.family, 4 | 6)
-        || event.hook != event.family
-        || event.protocol != TCP
+    let valid_hook = matches!(
+        (event.family, event.hook),
+        (4, HOOK_CONNECT4 | HOOK_SENDMSG4) | (6, HOOK_CONNECT6 | HOOK_SENDMSG6)
+    );
+    if !valid_hook
+        || !matches!(event.protocol, TCP | UDP)
         || !matches!(
             (event.action, event.policy_id),
             (ACTION_ALLOWED, 0) | (ACTION_DENIED, 1..=u32::MAX)
@@ -98,7 +101,7 @@ mod tests {
         for (offset, value) in [
             (42, 1),
             (44, 5),
-            (45, 17),
+            (45, 1),
             (46, 1),
             (47, 6),
             (48, 1),
@@ -115,5 +118,21 @@ mod tests {
             }
             assert!(decode(&bad).is_err(), "offset {offset}");
         }
+        // UDP connect4 and sendmsg4/sendmsg6 events must decode cleanly.
+        let mut udp4 = b;
+        udp4[45] = UDP;
+        udp4[47] = HOOK_SENDMSG4;
+        assert_eq!(decode(&udp4).unwrap().protocol, UDP);
+        let mut udp6 = b;
+        udp6[24..40].copy_from_slice(&[0x20, 1, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+        udp6[44] = 6;
+        udp6[45] = UDP;
+        udp6[47] = HOOK_SENDMSG6;
+        assert_eq!(decode(&udp6).unwrap().hook, HOOK_SENDMSG6);
+        // Mismatched family vs sendmsg hook must fail.
+        let mut mismatch = b;
+        mismatch[45] = UDP;
+        mismatch[47] = HOOK_SENDMSG6;
+        assert_eq!(decode(&mismatch), Err(DecodeError::Value));
     }
 }

@@ -369,7 +369,12 @@ fn m1_counter_has_an_unconditional_allow_tail() {
 #[test]
 fn m3_hooks_share_scoped_policy_and_user_metadata_reads_are_scoped() {
     let source = fs::read_to_string(root().join("crates/veil-warden-ebpf/src/connect.rs")).unwrap();
-    for name in ["monitor_connect4", "monitor_connect6"] {
+    for name in [
+        "monitor_connect4",
+        "monitor_connect6",
+        "monitor_sendmsg4",
+        "monitor_sendmsg6",
+    ] {
         let file = syn::parse_file(&source).unwrap();
         let function = file
             .items

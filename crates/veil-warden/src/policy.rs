@@ -1,7 +1,30 @@
 // SPDX-License-Identifier: MIT
 use std::net::IpAddr;
-use veil_warden_common::{RuleKey, TCP, rule_key};
+use veil_warden_common::{RuleKey, TCP, UDP, rule_key};
+pub fn parse_protocol(proto: &str) -> Result<u8, Box<dyn std::error::Error>> {
+    match proto {
+        "tcp" | "TCP" => Ok(TCP),
+        "udp" | "UDP" => Ok(UDP),
+        _ => Err("protocol must be tcp or udp".into()),
+    }
+}
+pub fn protocol_name(k: &RuleKey) -> &'static str {
+    if k[19] == UDP { "udp" } else { "tcp" }
+}
+pub fn protocol_label(k: &RuleKey) -> &'static str {
+    if k[19] == UDP { "UDP" } else { "TCP" }
+}
 pub fn key(ip: &str, port: &str) -> Result<RuleKey, Box<dyn std::error::Error>> {
+    key_with_protocol(ip, port, TCP)
+}
+pub fn key_with_protocol(
+    ip: &str,
+    port: &str,
+    protocol: u8,
+) -> Result<RuleKey, Box<dyn std::error::Error>> {
+    if protocol != TCP && protocol != UDP {
+        return Err("protocol must be tcp or udp".into());
+    }
     let ip: IpAddr = ip.parse()?;
     let port: u16 = port.parse()?;
     if port == 0 {
@@ -18,7 +41,7 @@ pub fn key(ip: &str, port: &str) -> Result<RuleKey, Box<dyn std::error::Error>> 
             6
         }
     };
-    Ok(rule_key(address, family, port, TCP))
+    Ok(rule_key(address, family, port, protocol))
 }
 pub fn destination(k: &RuleKey) -> String {
     let port = u16::from_le_bytes([k[16], k[17]]);
@@ -42,6 +65,12 @@ pub fn parse_client_args(args: &[String]) -> Result<(bool, &[String]), Box<dyn s
         [op, ip, port] if op == "add" || op == "remove" => {
             key(ip, port)?;
         }
+        [op, ip, port, proto] if op == "add" || op == "remove" => {
+            key_with_protocol(ip, port, parse_protocol(proto)?)?;
+        }
+        [op, ip, port] if op == "add-udp" || op == "remove-udp" => {
+            key_with_protocol(ip, port, UDP)?;
+        }
         [op, pairs @ ..] if op == "replace" => {
             if pairs.is_empty()
                 || !pairs.len().is_multiple_of(2)
@@ -58,7 +87,7 @@ pub fn parse_client_args(args: &[String]) -> Result<(bool, &[String]), Box<dyn s
         }
         _ => {
             return Err(
-                "policy [--allow-any-host] list | add IP PORT | remove IP PORT | replace IP PORT [IP PORT ...]"
+                "policy [--allow-any-host] list | add IP PORT [tcp|udp] | remove IP PORT [tcp|udp] | add-udp IP PORT | remove-udp IP PORT | replace IP PORT [IP PORT ...]"
                     .into(),
             );
         }
@@ -93,7 +122,7 @@ pub mod control {
             bank1: HashMap<MapData, RuleKey, u32>,
             mut active_bank_map: Array<MapData, u32>,
             enforce: bool,
-            initial: Option<RuleKey>,
+            initial: Vec<RuleKey>,
         ) -> Result<Self, Error> {
             let listener = UnixListener::bind_addr(&SocketAddr::from_abstract_name(SOCKET)?)?;
             listener.set_nonblocking(true)?;
@@ -106,18 +135,18 @@ pub mod control {
                 enforce,
                 next_id: 1,
             };
-            if let Some(k) = initial {
+            for k in initial {
                 this.add(k)?;
             }
             Ok(this)
         }
         fn validate_rule_key(k: RuleKey) -> Result<(), Error> {
-            if k[19] != TCP
+            if (k[19] != TCP && k[19] != UDP)
                 || !matches!(k[18], 4 | 6)
                 || k[16..18] == [0, 0]
                 || (k[18] == 4 && k[4..16] != [0; 12])
             {
-                return Err("invalid TCP destination tuple".into());
+                return Err("invalid TCP/UDP destination tuple".into());
             }
             Ok(())
         }
@@ -193,8 +222,9 @@ pub mod control {
             for item in self.banks[self.active_bank].iter() {
                 let (k, id) = item?;
                 rows.push(format!(
-                    "rule id={id} destination={} protocol=tcp",
-                    destination(&k)
+                    "rule id={id} destination={} protocol={}",
+                    destination(&k),
+                    protocol_name(&k),
                 ));
             }
             rows.sort();
@@ -214,7 +244,27 @@ pub mod control {
                     let k = key(ip, port)?;
                     let id = self.add(k)?;
                     Ok(format!(
-                        "added id={id} destination={}\n{}",
+                        "added id={id} destination={} protocol=tcp\n{}",
+                        destination(&k),
+                        self.list()?
+                    ))
+                }
+                ["add", ip, port, proto] => {
+                    let p = parse_protocol(proto)?;
+                    let k = key_with_protocol(ip, port, p)?;
+                    let id = self.add(k)?;
+                    Ok(format!(
+                        "added id={id} destination={} protocol={}\n{}",
+                        destination(&k),
+                        protocol_name(&k),
+                        self.list()?
+                    ))
+                }
+                ["add-udp", ip, port] => {
+                    let k = key_with_protocol(ip, port, UDP)?;
+                    let id = self.add(k)?;
+                    Ok(format!(
+                        "added id={id} destination={} protocol=udp\n{}",
                         destination(&k),
                         self.list()?
                     ))
@@ -226,7 +276,33 @@ pub mod control {
                     let k = key(ip, port)?;
                     self.remove(k)?;
                     Ok(format!(
-                        "removed destination={}\n{}",
+                        "removed destination={} protocol=tcp\n{}",
+                        destination(&k),
+                        self.list()?
+                    ))
+                }
+                ["remove", ip, port, proto] => {
+                    if !self.enforce {
+                        return Err("observe mode cannot change deny rules".into());
+                    }
+                    let p = parse_protocol(proto)?;
+                    let k = key_with_protocol(ip, port, p)?;
+                    self.remove(k)?;
+                    Ok(format!(
+                        "removed destination={} protocol={}\n{}",
+                        destination(&k),
+                        protocol_name(&k),
+                        self.list()?
+                    ))
+                }
+                ["remove-udp", ip, port] => {
+                    if !self.enforce {
+                        return Err("observe mode cannot change deny rules".into());
+                    }
+                    let k = key_with_protocol(ip, port, UDP)?;
+                    self.remove(k)?;
+                    Ok(format!(
+                        "removed destination={} protocol=udp\n{}",
                         destination(&k),
                         self.list()?
                     ))
@@ -248,7 +324,7 @@ pub mod control {
                     ))
                 }
                 _ => Err(
-                    "expected list | add IP PORT | remove IP PORT | replace IP PORT [IP PORT ...]"
+                    "expected list | add IP PORT [tcp|udp] | remove IP PORT [tcp|udp] | add-udp IP PORT | remove-udp IP PORT | replace IP PORT [IP PORT ...]"
                         .into(),
                 ),
             }
@@ -360,10 +436,18 @@ mod tests {
         let replace_args = args("--allow-any-host replace 127.0.0.1 8080 ::1 9090");
         let (allow, cmd) = parse_client_args(&replace_args).unwrap();
         assert!(allow && cmd == ["replace", "127.0.0.1", "8080", "::1", "9090"]);
+        let add_udp = args("--allow-any-host add 127.0.0.1 443 udp");
+        let (allow, cmd) = parse_client_args(&add_udp).unwrap();
+        assert!(allow && cmd == ["add", "127.0.0.1", "443", "udp"]);
+        let add_udp_short = args("--allow-any-host add-udp 127.0.0.1 53");
+        let (allow, cmd) = parse_client_args(&add_udp_short).unwrap();
+        assert!(allow && cmd == ["add-udp", "127.0.0.1", "53"]);
         for bad in [
             "",
             "--allow-any-host",
             "--allow-any-host add 127.0.0.1 0",
+            "--allow-any-host add 127.0.0.1 443 icmp",
+            "--allow-any-host add-udp 127.0.0.1 0",
             "add --allow-any-host 127.0.0.1 8080",
             "replace",
             "replace 127.0.0.1",
