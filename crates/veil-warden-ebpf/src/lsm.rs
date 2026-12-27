@@ -28,6 +28,8 @@ static LSM_STATS: PerCpuArray<u64> = PerCpuArray::with_max_entries(LSM_STAT_ENTR
 #[map]
 static LSM_MODE: Array<u32> = Array::with_max_entries(1, 0);
 #[map]
+static LSM_NET_MODE: Array<u32> = Array::with_max_entries(1, 0);
+#[map]
 static LSM_ACTIVE_BANK: Array<u32> = Array::with_max_entries(1, 0);
 #[map]
 static LSM_LAYOUT: Array<u32> = Array::with_max_entries(LAYOUT_ENTRIES, 0);
@@ -149,6 +151,16 @@ fn scope_and_revoked(cgroup_id: u64) -> (bool, bool) {
     (true, revoked)
 }
 
+#[inline(always)]
+fn fail_closed_error(cgroup_id: u64, hook: u8, reason: u32, protocol: u8) -> i32 {
+    let mode = LSM_MODE.get(0).copied().unwrap_or(LSM_MODE_ENFORCE);
+    let decision = lsm_fail_closed_on_error(mode);
+    if decision != LSM_ALLOW {
+        emit_event(cgroup_id, 0, 0, hook, decision, reason, 0, 0, protocol);
+    }
+    decision
+}
+
 #[lsm(hook = "bprm_check_security")]
 pub fn lsm_bprm_check(ctx: LsmContext) -> i32 {
     let retval: i32 = ctx.arg(1);
@@ -177,19 +189,19 @@ pub fn lsm_bprm_check(ctx: LsmContext) -> i32 {
     }
     let bprm_ptr: *const u8 = ctx.arg(0);
     if bprm_ptr.is_null() || LSM_LAYOUT.get(LAYOUT_READY).copied().unwrap_or(0) == 0 {
-        return LSM_ALLOW;
+        return fail_closed_error(cgroup_id, HOOK_LSM_BPRM, LSM_FAIL_CLOSED_REASON_LAYOUT, 0);
     }
     let off_bprm_file = (LSM_LAYOUT.get(LAYOUT_BPRM_FILE).copied().unwrap_or(0) & 0x0fff) as usize;
     // SAFETY: `bprm_ptr` is `struct linux_binprm *` from the kernel LSM hook.
     let Ok(file_ptr) =
         (unsafe { bpf_probe_read_kernel(bprm_ptr.add(off_bprm_file) as *const *const u8) })
     else {
-        return LSM_ALLOW;
+        return fail_closed_error(cgroup_id, HOOK_LSM_BPRM, LSM_FAIL_CLOSED_REASON_READ_ERR, 0);
     };
     let Some(key) = read_inode_key_from_file(file_ptr) else {
-        return LSM_ALLOW;
+        return fail_closed_error(cgroup_id, HOOK_LSM_BPRM, LSM_FAIL_CLOSED_REASON_READ_ERR, 0);
     };
-    let mode = LSM_MODE.get(0).copied().unwrap_or(LSM_MODE_OBSERVE);
+    let mode = LSM_MODE.get(0).copied().unwrap_or(LSM_MODE_ENFORCE);
     let bank = LSM_ACTIVE_BANK.get(0).copied().unwrap_or(0);
     let matched = if bank == 0 {
         unsafe { LSM_EXEC_ALLOW_0.get(&key).copied().unwrap_or(0) }
@@ -222,16 +234,12 @@ pub fn lsm_file_open(ctx: LsmContext) -> i32 {
     if !in_scope {
         return LSM_ALLOW;
     }
-    let file_ptr: *const u8 = ctx.arg(0);
-    let Some(key) = read_inode_key_from_file(file_ptr) else {
-        return LSM_ALLOW;
-    };
     if revoked {
         bump_stat(LSM_STAT_ATTEMPTS);
         emit_event(
             cgroup_id,
-            inode_key_dev(&key),
-            inode_key_ino(&key),
+            0,
+            0,
             HOOK_LSM_FILE_OPEN,
             LSM_DENY_EPERM,
             0xffff,
@@ -241,7 +249,17 @@ pub fn lsm_file_open(ctx: LsmContext) -> i32 {
         );
         return LSM_DENY_EPERM;
     }
-    let mode = LSM_MODE.get(0).copied().unwrap_or(LSM_MODE_OBSERVE);
+    let file_ptr: *const u8 = ctx.arg(0);
+    let Some(key) = read_inode_key_from_file(file_ptr) else {
+        bump_stat(LSM_STAT_ATTEMPTS);
+        return fail_closed_error(
+            cgroup_id,
+            HOOK_LSM_FILE_OPEN,
+            LSM_FAIL_CLOSED_REASON_READ_ERR,
+            0,
+        );
+    };
+    let mode = LSM_MODE.get(0).copied().unwrap_or(LSM_MODE_ENFORCE);
     let bank = LSM_ACTIVE_BANK.get(0).copied().unwrap_or(0);
     let matched = if bank == 0 {
         unsafe { LSM_FILE_DENY_0.get(&key).copied().unwrap_or(0) }
@@ -265,6 +283,43 @@ pub fn lsm_file_open(ctx: LsmContext) -> i32 {
         0,
     );
     decision
+}
+
+#[inline(always)]
+fn parse_sockaddr(addr_ptr: *const u8, addrlen: i32) -> Result<Option<([u8; 16], u8, u16)>, ()> {
+    if addr_ptr.is_null() || addrlen < 2 {
+        return Ok(None);
+    }
+    // SAFETY: `addr_ptr` is a kernel `struct sockaddr *` from an LSM socket hook.
+    let sa_family = unsafe { bpf_probe_read_kernel(addr_ptr as *const u16) }.map_err(|_| ())?;
+    let mut address = [0u8; 16];
+    if sa_family == AF_INET {
+        if addrlen < 16 {
+            return Err(());
+        }
+        let raw_port =
+            unsafe { bpf_probe_read_kernel(addr_ptr.add(2) as *const u16) }.map_err(|_| ())?;
+        let ip4 =
+            unsafe { bpf_probe_read_kernel(addr_ptr.add(4) as *const [u8; 4]) }.map_err(|_| ())?;
+        address[0] = ip4[0];
+        address[1] = ip4[1];
+        address[2] = ip4[2];
+        address[3] = ip4[3];
+        Ok(Some((address, 4u8, u16::from_be(raw_port))))
+    } else if sa_family == AF_INET6 {
+        if addrlen < 28 {
+            return Err(());
+        }
+        let raw_port =
+            unsafe { bpf_probe_read_kernel(addr_ptr.add(2) as *const u16) }.map_err(|_| ())?;
+        let ip6 =
+            unsafe { bpf_probe_read_kernel(addr_ptr.add(8) as *const [u8; 16]) }.map_err(|_| ())?;
+        address = ip6;
+        Ok(Some((address, 6u8, u16::from_be(raw_port))))
+    } else {
+        // Non-IP socket family (e.g. AF_UNIX) — handled by filesystem/Landlock rules.
+        Ok(None)
+    }
 }
 
 #[lsm(hook = "socket_connect")]
@@ -295,48 +350,32 @@ pub fn lsm_socket_connect(ctx: LsmContext) -> i32 {
     }
     let addr_ptr: *const u8 = ctx.arg(1);
     let addrlen: i32 = ctx.arg(2);
-    if addr_ptr.is_null() || addrlen < 16 {
-        return LSM_ALLOW;
-    }
-    // SAFETY: `addr_ptr` is kernel-copied `struct sockaddr *` in `security_socket_connect`.
-    let Ok(sa_family) = (unsafe { bpf_probe_read_kernel(addr_ptr as *const u16) }) else {
-        return LSM_ALLOW;
+    let parsed = match parse_sockaddr(addr_ptr, addrlen) {
+        Ok(Some(v)) => v,
+        Ok(None) => return LSM_ALLOW,
+        Err(()) => {
+            return fail_closed_error(
+                cgroup_id,
+                HOOK_LSM_SOCKET_CONNECT,
+                LSM_FAIL_CLOSED_REASON_READ_ERR,
+                TCP,
+            );
+        }
     };
-    let mut address = [0u8; 16];
-    let (family, port) = if sa_family == AF_INET {
-        let Ok(raw_port) = (unsafe { bpf_probe_read_kernel(addr_ptr.add(2) as *const u16) }) else {
-            return LSM_ALLOW;
-        };
-        let Ok(ip4) = (unsafe { bpf_probe_read_kernel(addr_ptr.add(4) as *const [u8; 4]) }) else {
-            return LSM_ALLOW;
-        };
-        address[0] = ip4[0];
-        address[1] = ip4[1];
-        address[2] = ip4[2];
-        address[3] = ip4[3];
-        (4u8, u16::from_be(raw_port))
-    } else if sa_family == AF_INET6 && addrlen >= 28 {
-        let Ok(raw_port) = (unsafe { bpf_probe_read_kernel(addr_ptr.add(2) as *const u16) }) else {
-            return LSM_ALLOW;
-        };
-        let Ok(ip6) = (unsafe { bpf_probe_read_kernel(addr_ptr.add(8) as *const [u8; 16]) }) else {
-            return LSM_ALLOW;
-        };
-        address = ip6;
-        (6u8, u16::from_be(raw_port))
-    } else {
-        return LSM_ALLOW;
-    };
-
+    let (address, family, port) = parsed;
     let key = rule_key(address, family, port, TCP);
-    let mode = LSM_MODE.get(0).copied().unwrap_or(LSM_MODE_OBSERVE);
+    let mode = LSM_MODE.get(0).copied().unwrap_or(LSM_MODE_ENFORCE);
+    let net_mode = LSM_NET_MODE
+        .get(0)
+        .copied()
+        .unwrap_or(LSM_NET_MODE_DENYLIST);
     let bank = LSM_ACTIVE_BANK.get(0).copied().unwrap_or(0);
     let matched = if bank == 0 {
         unsafe { LSM_NET_DENY_0.get(&key).copied().unwrap_or(0) }
     } else {
         unsafe { LSM_NET_DENY_1.get(&key).copied().unwrap_or(0) }
     };
-    let decision = lsm_verdict(0, true, false, mode, HOOK_LSM_SOCKET_CONNECT, matched);
+    let decision = lsm_net_verdict(0, true, false, mode, net_mode, matched);
     emit_event(
         cgroup_id,
         0,
@@ -347,6 +386,140 @@ pub fn lsm_socket_connect(ctx: LsmContext) -> i32 {
         port,
         family,
         TCP,
+    );
+    decision
+}
+
+/// Enforces destination policy on unconnected datagrams (UDP/DNS:53/QUIC:443 via `sendto`/`sendmsg`).
+#[lsm(hook = "socket_sendmsg")]
+pub fn lsm_socket_sendmsg(ctx: LsmContext) -> i32 {
+    let retval: i32 = ctx.arg(3);
+    if retval != 0 {
+        return retval;
+    }
+    let cgroup_id = unsafe { bpf_get_current_cgroup_id() };
+    let (in_scope, revoked) = scope_and_revoked(cgroup_id);
+    if !in_scope {
+        return LSM_ALLOW;
+    }
+    if revoked {
+        bump_stat(LSM_STAT_ATTEMPTS);
+        emit_event(
+            cgroup_id,
+            0,
+            0,
+            HOOK_LSM_SOCKET_SENDMSG,
+            LSM_DENY_EPERM,
+            0xffff,
+            0,
+            0,
+            UDP,
+        );
+        return LSM_DENY_EPERM;
+    }
+    // `struct msghdr { void *msg_name (offset 0); int msg_namelen (offset 8); ... }` on 64-bit Linux.
+    let msg_ptr: *const u8 = ctx.arg(1);
+    if msg_ptr.is_null() {
+        return fail_closed_error(
+            cgroup_id,
+            HOOK_LSM_SOCKET_SENDMSG,
+            LSM_FAIL_CLOSED_REASON_READ_ERR,
+            UDP,
+        );
+    }
+    let Ok(msg_name) = (unsafe { bpf_probe_read_kernel(msg_ptr as *const *const u8) }) else {
+        return fail_closed_error(
+            cgroup_id,
+            HOOK_LSM_SOCKET_SENDMSG,
+            LSM_FAIL_CLOSED_REASON_READ_ERR,
+            UDP,
+        );
+    };
+    let Ok(msg_namelen) = (unsafe { bpf_probe_read_kernel(msg_ptr.add(8) as *const i32) }) else {
+        return fail_closed_error(
+            cgroup_id,
+            HOOK_LSM_SOCKET_SENDMSG,
+            LSM_FAIL_CLOSED_REASON_READ_ERR,
+            UDP,
+        );
+    };
+    if msg_name.is_null() || msg_namelen <= 0 {
+        // Connected socket send (destination already checked in `socket_connect`).
+        return LSM_ALLOW;
+    }
+    let parsed = match parse_sockaddr(msg_name, msg_namelen) {
+        Ok(Some(v)) => v,
+        Ok(None) => return LSM_ALLOW,
+        Err(()) => {
+            return fail_closed_error(
+                cgroup_id,
+                HOOK_LSM_SOCKET_SENDMSG,
+                LSM_FAIL_CLOSED_REASON_READ_ERR,
+                UDP,
+            );
+        }
+    };
+    let (address, family, port) = parsed;
+    bump_stat(LSM_STAT_ATTEMPTS);
+    let key = rule_key(address, family, port, UDP);
+    let mode = LSM_MODE.get(0).copied().unwrap_or(LSM_MODE_ENFORCE);
+    let net_mode = LSM_NET_MODE
+        .get(0)
+        .copied()
+        .unwrap_or(LSM_NET_MODE_DENYLIST);
+    let bank = LSM_ACTIVE_BANK.get(0).copied().unwrap_or(0);
+    let matched = if bank == 0 {
+        unsafe { LSM_NET_DENY_0.get(&key).copied().unwrap_or(0) }
+    } else {
+        unsafe { LSM_NET_DENY_1.get(&key).copied().unwrap_or(0) }
+    };
+    let decision = lsm_net_verdict(0, true, false, mode, net_mode, matched);
+    emit_event(
+        cgroup_id,
+        0,
+        0,
+        HOOK_LSM_SOCKET_SENDMSG,
+        decision,
+        matched,
+        port,
+        family,
+        UDP,
+    );
+    decision
+}
+
+/// Blocks `ptrace` attach and `/proc/<pid>/mem` cross-process inspection from scoped cgroups.
+#[lsm(hook = "ptrace_access_check")]
+pub fn lsm_ptrace_access_check(ctx: LsmContext) -> i32 {
+    let retval: i32 = ctx.arg(2);
+    if retval != 0 {
+        return retval;
+    }
+    let cgroup_id = unsafe { bpf_get_current_cgroup_id() };
+    let (in_scope, revoked) = scope_and_revoked(cgroup_id);
+    if !in_scope {
+        return LSM_ALLOW;
+    }
+    bump_stat(LSM_STAT_ATTEMPTS);
+    let mode = LSM_MODE.get(0).copied().unwrap_or(LSM_MODE_ENFORCE);
+    let decision = lsm_verdict(
+        0,
+        true,
+        revoked,
+        mode,
+        HOOK_LSM_PTRACE_ACCESS_CHECK,
+        LSM_PTRACE_POLICY_ID,
+    );
+    emit_event(
+        cgroup_id,
+        0,
+        0,
+        HOOK_LSM_PTRACE_ACCESS_CHECK,
+        decision,
+        LSM_PTRACE_POLICY_ID,
+        0,
+        0,
+        0,
     );
     decision
 }

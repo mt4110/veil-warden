@@ -35,16 +35,16 @@ pub fn check_bpf_lsm_preflight() -> Result<String, Error> {
     Ok(trimmed)
 }
 
-fn file_inode_key(path: &Path) -> Result<InodeKey, Error> {
+pub(crate) fn file_inode_key(path: &Path) -> Result<InodeKey, Error> {
     let meta = fs::metadata(path)?;
     Ok(inode_key(st_dev_to_kernel_dev_t(meta.dev()), meta.ino()))
 }
 
-fn cgroup_id_of_dir(dir: &Path) -> Result<u64, Error> {
+pub(crate) fn cgroup_id_of_dir(dir: &Path) -> Result<u64, Error> {
     Ok(fs::metadata(dir)?.ino())
 }
 
-fn attach_lsm_hook(
+pub(crate) fn attach_lsm_hook(
     bpf: &mut Ebpf,
     btf: &Btf,
     prog_name: &str,
@@ -59,7 +59,7 @@ fn attach_lsm_hook(
     Ok(prog.take_link(link_id)?.into())
 }
 
-fn populate_layout(bpf: &mut Ebpf, offsets: KernelLsmOffsets) -> Result<(), Error> {
+pub(crate) fn populate_layout(bpf: &mut Ebpf, offsets: KernelLsmOffsets) -> Result<(), Error> {
     let mut layout =
         Array::<_, u32>::try_from(bpf.map_mut("LSM_LAYOUT").ok_or("LSM_LAYOUT map missing")?)?;
     layout.set(LAYOUT_BPRM_FILE, offsets.bprm_file, 0)?;

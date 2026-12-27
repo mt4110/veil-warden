@@ -14,6 +14,8 @@ mod loader;
 mod loopback_test;
 #[cfg(target_os = "linux")]
 mod lsm;
+#[cfg(target_os = "linux")]
+mod lsm_enforce;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod output;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -38,6 +40,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return loopback_test::run(&args[1..]);
         #[cfg(not(target_os = "linux"))]
         return Err("test-loopback requires Linux".into());
+    }
+    if args.first().is_some_and(|arg| arg == "lsm") {
+        if args.get(1).is_some_and(|arg| arg == "enforce") {
+            #[cfg(target_os = "linux")]
+            return lsm_enforce::run_lsm_enforce(&args[2..]);
+            #[cfg(not(target_os = "linux"))]
+            return Err("lsm enforce requires Linux with CONFIG_BPF_LSM=y".into());
+        }
+        return Err(
+            "usage: veil-warden lsm enforce --object PATH --cgroup CGROUP_DIR [...]".into(),
+        );
     }
     if args.first().is_some_and(|arg| arg == "lsm-bench") {
         #[cfg(target_os = "linux")]
