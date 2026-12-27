@@ -116,6 +116,15 @@ pub const LSM_CGROUP_CAPACITY: u32 = 64;
 pub const HOOK_LSM_BPRM: u8 = 21;
 pub const HOOK_LSM_FILE_OPEN: u8 = 22;
 pub const HOOK_LSM_SOCKET_CONNECT: u8 = 23;
+pub const HOOK_LSM_SOCKET_SENDMSG: u8 = 24;
+pub const HOOK_LSM_PTRACE_ACCESS_CHECK: u8 = 25;
+
+pub const LSM_NET_MODE_DENYLIST: u32 = 0;
+pub const LSM_NET_MODE_ALLOWLIST: u32 = 1;
+
+pub const LSM_FAIL_CLOSED_REASON_LAYOUT: u32 = 0xfffe;
+pub const LSM_FAIL_CLOSED_REASON_READ_ERR: u32 = 0xfffd;
+pub const LSM_PTRACE_POLICY_ID: u32 = 0xfffc;
 
 pub const LSM_STAT_ATTEMPTS: u32 = 0;
 pub const LSM_STAT_DENIED: u32 = 1;
@@ -130,7 +139,10 @@ pub const LAYOUT_INODE_SB: u32 = 2;
 pub const LAYOUT_INODE_INO: u32 = 3;
 pub const LAYOUT_SB_DEV: u32 = 4;
 pub const LAYOUT_READY: u32 = 5;
-pub const LAYOUT_ENTRIES: u32 = 6;
+pub const LAYOUT_SOCKET_TYPE: u32 = 6;
+pub const LAYOUT_SOCKET_SK: u32 = 7;
+pub const LAYOUT_SK_FAMILY: u32 = 8;
+pub const LAYOUT_ENTRIES: u32 = 9;
 
 /// Kernel `dev_t` encoding (`MKDEV(major, minor) = (major << 20) | minor`).
 pub const fn kernel_dev_t(major: u32, minor: u32) -> u32 {
@@ -228,14 +240,59 @@ pub const fn lsm_verdict(
                 LSM_DENY_EPERM
             }
         }
-        HOOK_LSM_FILE_OPEN | HOOK_LSM_SOCKET_CONNECT => {
+        HOOK_LSM_FILE_OPEN | HOOK_LSM_SOCKET_CONNECT | HOOK_LSM_SOCKET_SENDMSG => {
             if matched_policy_id != 0 {
                 LSM_DENY_EPERM
             } else {
                 LSM_ALLOW
             }
         }
-        _ => LSM_ALLOW,
+        HOOK_LSM_PTRACE_ACCESS_CHECK => LSM_DENY_EPERM,
+        _ => LSM_DENY_EPERM,
+    }
+}
+
+/// Fail-closed verdict for kernel read errors or unready BTF layout inside a scoped cgroup.
+pub const fn lsm_fail_closed_on_error(mode: u32) -> i32 {
+    if mode == LSM_MODE_ENFORCE {
+        LSM_DENY_EPERM
+    } else {
+        LSM_ALLOW
+    }
+}
+
+/// Network LSM verdict supporting both denylist (`0`) and strict allowlist (`1`) policies
+/// across `socket_connect` (TCP/connected UDP) and `socket_sendmsg` (unconnected UDP/QUIC).
+pub const fn lsm_net_verdict(
+    prior_retval: i32,
+    in_scope: bool,
+    cgroup_revoked: bool,
+    mode: u32,
+    net_mode: u32,
+    matched_policy_id: u32,
+) -> i32 {
+    if prior_retval != 0 {
+        return prior_retval;
+    }
+    if !in_scope {
+        return LSM_ALLOW;
+    }
+    if cgroup_revoked {
+        return LSM_DENY_EPERM;
+    }
+    if mode != LSM_MODE_ENFORCE {
+        return LSM_ALLOW;
+    }
+    if net_mode == LSM_NET_MODE_ALLOWLIST {
+        if matched_policy_id != 0 {
+            LSM_ALLOW
+        } else {
+            LSM_DENY_EPERM
+        }
+    } else if matched_policy_id != 0 {
+        LSM_DENY_EPERM
+    } else {
+        LSM_ALLOW
     }
 }
 
@@ -288,6 +345,38 @@ mod lsm_policy_tests {
         assert_eq!(
             lsm_verdict(0, true, false, LSM_MODE_ENFORCE, HOOK_LSM_SOCKET_CONNECT, 1),
             LSM_DENY_EPERM
+        );
+        // PTRACE_ACCESS_CHECK is always denied in enforce mode inside scoped cgroup.
+        assert_eq!(
+            lsm_verdict(
+                0,
+                true,
+                false,
+                LSM_MODE_ENFORCE,
+                HOOK_LSM_PTRACE_ACCESS_CHECK,
+                0
+            ),
+            LSM_DENY_EPERM
+        );
+        // Fail-closed error helper denies in enforce mode and allows in observe mode.
+        assert_eq!(lsm_fail_closed_on_error(LSM_MODE_ENFORCE), LSM_DENY_EPERM);
+        assert_eq!(lsm_fail_closed_on_error(LSM_MODE_OBSERVE), LSM_ALLOW);
+        // Allowlist network verdict allows matched rules and denies unmatched rules.
+        assert_eq!(
+            lsm_net_verdict(0, true, false, LSM_MODE_ENFORCE, LSM_NET_MODE_ALLOWLIST, 1),
+            LSM_ALLOW
+        );
+        assert_eq!(
+            lsm_net_verdict(0, true, false, LSM_MODE_ENFORCE, LSM_NET_MODE_ALLOWLIST, 0),
+            LSM_DENY_EPERM
+        );
+        assert_eq!(
+            lsm_net_verdict(0, true, false, LSM_MODE_ENFORCE, LSM_NET_MODE_DENYLIST, 1),
+            LSM_DENY_EPERM
+        );
+        assert_eq!(
+            lsm_net_verdict(0, true, false, LSM_MODE_ENFORCE, LSM_NET_MODE_DENYLIST, 0),
+            LSM_ALLOW
         );
     }
 }

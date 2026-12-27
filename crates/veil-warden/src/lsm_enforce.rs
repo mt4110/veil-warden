@@ -1,0 +1,335 @@
+// SPDX-License-Identifier: MIT
+//! Production eBPF LSM enforcement subcommand (`veil-warden lsm enforce`) (`C-1`, `H-1`).
+//!
+//! Attaches all 5 Pure-Rust Aya eBPF LSM hooks synchronously inside the kernel:
+//! 1. `bprm_check_security` (inode-keyed execution allowlist, fail-closed on read/layout error)
+//! 2. `file_open` (inode-keyed sensitive file denylist, fail-closed on read/layout error)
+//! 3. `socket_connect` (TCP destination allowlist/denylist, fail-closed on read error)
+//! 4. `socket_sendmsg` (unconnected UDP/DNS/QUIC destination allowlist/denylist, fail-closed)
+//! 5. `ptrace_access_check` (blocks `ptrace` / cross-process memory inspection in scoped cgroup)
+
+use crate::btf_layout::load_kernel_lsm_offsets;
+use crate::lsm::{
+    attach_lsm_hook, cgroup_id_of_dir, check_bpf_lsm_preflight, file_inode_key, populate_layout,
+};
+use aya::{
+    Btf,
+    maps::{Array, HashMap, PerCpuArray},
+};
+use std::fs;
+use std::net::IpAddr;
+use std::path::{Path, PathBuf};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+use std::time::{Duration, Instant};
+use veil_warden_common::*;
+
+type Error = Box<dyn std::error::Error>;
+
+pub const LSM_ENFORCE_USAGE: &str = "\
+Usage:
+  veil-warden lsm enforce --object PATH --cgroup CGROUP_DIR [OPTIONS]
+
+Options:
+  --net-mode allowlist|denylist   Network policy mode (default: allowlist)
+  --allow-exec PATH               Allow ELF executable by (dev, ino) (repeatable)
+  --deny-file PATH                Deny file open by (dev, ino) (repeatable)
+  --net-rule IP:PORT[/tcp|/udp]   Allowlist or denylist endpoint rule (repeatable)
+  --presign-list PATH             Newline-delimited verified executable list (from veil-presign)
+  --kill-flag-file PATH           If this file exists, immediately revoke cgroup in kernel
+  --duration-secs N               Run for N seconds then cleanly detach (omit to run until SIGINT/SIGTERM)
+  --ready-file PATH               Write JSON readiness metadata once all 5 LSM hooks are attached";
+
+#[derive(Debug, Clone)]
+pub struct LsmEnforceConfig {
+    pub object: PathBuf,
+    pub cgroup_dir: PathBuf,
+    pub net_mode: u32,
+    pub allow_exec_paths: Vec<PathBuf>,
+    pub deny_file_paths: Vec<PathBuf>,
+    pub net_rules: Vec<RuleKey>,
+    pub kill_flag_file: Option<PathBuf>,
+    pub duration_secs: Option<u64>,
+    pub ready_file: Option<PathBuf>,
+}
+
+pub fn parse_net_rule(spec: &str) -> Result<RuleKey, Error> {
+    let (addr_port, proto) = match spec.rsplit_once('/') {
+        Some((lhs, "udp" | "UDP")) => (lhs, UDP),
+        Some((lhs, "tcp" | "TCP")) => (lhs, TCP),
+        Some((_, other)) => {
+            return Err(format!("unsupported protocol `{other}` (expected tcp or udp)").into());
+        }
+        None => (spec, TCP),
+    };
+    let (ip_str, port_str) = addr_port
+        .rsplit_once(':')
+        .ok_or_else(|| format!("invalid net rule `{spec}` (expected IP:PORT[/tcp|/udp])"))?;
+    let ip_clean = ip_str.trim_start_matches('[').trim_end_matches(']');
+    let ip: IpAddr = ip_clean.parse()?;
+    let port: u16 = port_str.parse()?;
+    let mut address = [0u8; 16];
+    let family = match ip {
+        IpAddr::V4(v4) => {
+            address[..4].copy_from_slice(&v4.octets());
+            4u8
+        }
+        IpAddr::V6(v6) => {
+            address = v6.octets();
+            6u8
+        }
+    };
+    Ok(rule_key(address, family, port, proto))
+}
+
+pub fn parse_enforce_args(args: &[String]) -> Result<Option<LsmEnforceConfig>, Error> {
+    if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help" | "help") {
+        println!("{LSM_ENFORCE_USAGE}");
+        return Ok(None);
+    }
+    let mut object: Option<PathBuf> = None;
+    let mut cgroup_dir: Option<PathBuf> = None;
+    let mut net_mode = LSM_NET_MODE_ALLOWLIST;
+    let mut allow_exec_paths = Vec::new();
+    let mut deny_file_paths = Vec::new();
+    let mut net_rules = Vec::new();
+    let mut kill_flag_file = None;
+    let mut duration_secs = None;
+    let mut ready_file = None;
+
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--object" => object = Some(PathBuf::from(iter.next().ok_or("missing --object")?)),
+            "--cgroup" => cgroup_dir = Some(PathBuf::from(iter.next().ok_or("missing --cgroup")?)),
+            "--net-mode" => match iter.next().ok_or("missing --net-mode")?.as_str() {
+                "allowlist" => net_mode = LSM_NET_MODE_ALLOWLIST,
+                "denylist" => net_mode = LSM_NET_MODE_DENYLIST,
+                other => {
+                    return Err(format!(
+                        "invalid --net-mode `{other}` (expected allowlist|denylist)"
+                    )
+                    .into());
+                }
+            },
+            "--allow-exec" => {
+                allow_exec_paths.push(PathBuf::from(iter.next().ok_or("missing --allow-exec")?));
+            }
+            "--deny-file" => {
+                deny_file_paths.push(PathBuf::from(iter.next().ok_or("missing --deny-file")?));
+            }
+            "--net-rule" => {
+                net_rules.push(parse_net_rule(iter.next().ok_or("missing --net-rule")?)?);
+            }
+            "--presign-list" => {
+                let list_path = PathBuf::from(iter.next().ok_or("missing --presign-list")?);
+                let text = fs::read_to_string(&list_path)?;
+                for line in text.lines() {
+                    let trimmed = line.trim();
+                    if !trimmed.is_empty() && !trimmed.starts_with('#') {
+                        allow_exec_paths.push(PathBuf::from(trimmed));
+                    }
+                }
+            }
+            "--kill-flag-file" => {
+                kill_flag_file = Some(PathBuf::from(
+                    iter.next().ok_or("missing --kill-flag-file")?,
+                ));
+            }
+            "--duration-secs" => {
+                duration_secs = Some(iter.next().ok_or("missing --duration-secs")?.parse()?);
+            }
+            "--ready-file" => {
+                ready_file = Some(PathBuf::from(iter.next().ok_or("missing --ready-file")?));
+            }
+            other => return Err(format!("unknown lsm enforce flag `{other}`").into()),
+        }
+    }
+
+    let object = object.ok_or("lsm enforce requires --object PATH")?;
+    let cgroup_dir = cgroup_dir.ok_or("lsm enforce requires --cgroup CGROUP_DIR")?;
+    Ok(Some(LsmEnforceConfig {
+        object,
+        cgroup_dir,
+        net_mode,
+        allow_exec_paths,
+        deny_file_paths,
+        net_rules,
+        kill_flag_file,
+        duration_secs,
+        ready_file,
+    }))
+}
+
+pub fn run_lsm_enforce(args: &[String]) -> Result<(), Error> {
+    let Some(cfg) = parse_enforce_args(args)? else {
+        return Ok(());
+    };
+    let active_lsm = check_bpf_lsm_preflight()?;
+    let offsets = load_kernel_lsm_offsets()?;
+    let cg_id = cgroup_id_of_dir(&cfg.cgroup_dir)?;
+
+    let btf = Btf::from_sys_fs()?;
+    let mut bpf = crate::loader::load_ebpf(&cfg.object)?;
+    populate_layout(&mut bpf, offsets)?;
+
+    {
+        let mut mode: Array<_, u32> = Array::try_from(bpf.map_mut("LSM_MODE").ok_or("LSM_MODE")?)?;
+        mode.set(0, LSM_MODE_ENFORCE, 0)?;
+        let mut net_mode: Array<_, u32> =
+            Array::try_from(bpf.map_mut("LSM_NET_MODE").ok_or("LSM_NET_MODE")?)?;
+        net_mode.set(0, cfg.net_mode, 0)?;
+        let mut bank: Array<_, u32> =
+            Array::try_from(bpf.map_mut("LSM_ACTIVE_BANK").ok_or("LSM_ACTIVE_BANK")?)?;
+        bank.set(0, 0, 0)?;
+        let mut scoped: HashMap<_, u64, u32> = HashMap::try_from(
+            bpf.map_mut("LSM_SCOPED_CGROUPS")
+                .ok_or("LSM_SCOPED_CGROUPS")?,
+        )?;
+        scoped.insert(cg_id, 1, 0)?;
+
+        for exec_path in &cfg.allow_exec_paths {
+            let key = file_inode_key(exec_path)?;
+            for name in ["LSM_EXEC_ALLOW_0", "LSM_EXEC_ALLOW_1"] {
+                let mut m: HashMap<_, InodeKey, u32> =
+                    HashMap::try_from(bpf.map_mut(name).ok_or(name)?)?;
+                m.insert(key, 1, 0)?;
+            }
+        }
+        for deny_path in &cfg.deny_file_paths {
+            let key = file_inode_key(deny_path)?;
+            for name in ["LSM_FILE_DENY_0", "LSM_FILE_DENY_1"] {
+                let mut m: HashMap<_, InodeKey, u32> =
+                    HashMap::try_from(bpf.map_mut(name).ok_or(name)?)?;
+                m.insert(key, 1, 0)?;
+            }
+        }
+        for &net_key in &cfg.net_rules {
+            for name in ["LSM_NET_DENY_0", "LSM_NET_DENY_1"] {
+                let mut m: HashMap<_, RuleKey, u32> =
+                    HashMap::try_from(bpf.map_mut(name).ok_or(name)?)?;
+                m.insert(net_key, 1, 0)?;
+            }
+        }
+    }
+
+    let link_bprm = attach_lsm_hook(&mut bpf, &btf, "lsm_bprm_check", "bprm_check_security")?;
+    let link_file = attach_lsm_hook(&mut bpf, &btf, "lsm_file_open", "file_open")?;
+    let link_conn = attach_lsm_hook(&mut bpf, &btf, "lsm_socket_connect", "socket_connect")?;
+    let link_send = attach_lsm_hook(&mut bpf, &btf, "lsm_socket_sendmsg", "socket_sendmsg")?;
+    let link_ptrace = attach_lsm_hook(
+        &mut bpf,
+        &btf,
+        "lsm_ptrace_access_check",
+        "ptrace_access_check",
+    )?;
+
+    let ready_json = format!(
+        "{{\"mode\":\"enforce\",\"fail_closed\":true,\"active_lsm\":\"{active_lsm}\",\"cgroup_id\":{cg_id},\"hooks\":5,\"net_mode\":\"{}\",\"allow_exec_count\":{},\"deny_file_count\":{},\"net_rule_count\":{}}}\n",
+        if cfg.net_mode == LSM_NET_MODE_ALLOWLIST {
+            "allowlist"
+        } else {
+            "denylist"
+        },
+        cfg.allow_exec_paths.len(),
+        cfg.deny_file_paths.len(),
+        cfg.net_rules.len(),
+    );
+    if let Some(rf) = &cfg.ready_file {
+        write_atomic_ready(rf, &ready_json)?;
+    }
+    print!("{ready_json}");
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let _ = signal_hook::flag::register(signal_hook::consts::SIGINT, stop.clone());
+    let _ = signal_hook::flag::register(signal_hook::consts::SIGTERM, stop.clone());
+
+    let start = Instant::now();
+    let mut revoked_applied = false;
+    while !stop.load(Ordering::Relaxed) {
+        if let Some(dur) = cfg.duration_secs
+            && start.elapsed() >= Duration::from_secs(dur)
+        {
+            break;
+        }
+        if !revoked_applied
+            && let Some(kf) = &cfg.kill_flag_file
+            && kf.exists()
+        {
+            let mut revoked: HashMap<_, u64, u32> = HashMap::try_from(
+                bpf.map_mut("LSM_REVOKED_CGROUPS")
+                    .ok_or("LSM_REVOKED_CGROUPS")?,
+            )?;
+            revoked.insert(cg_id, 1, 0)?;
+            revoked_applied = true;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    let stats_map: PerCpuArray<_, u64> =
+        PerCpuArray::try_from(bpf.map("LSM_STATS").ok_or("LSM_STATS")?)?;
+    let denied_total: u64 = stats_map.get(&LSM_STAT_DENIED, 0)?.iter().copied().sum();
+    let attempts_total: u64 = stats_map.get(&LSM_STAT_ATTEMPTS, 0)?.iter().copied().sum();
+
+    drop(link_bprm);
+    drop(link_file);
+    drop(link_conn);
+    drop(link_send);
+    drop(link_ptrace);
+    drop(bpf);
+
+    println!(
+        "{{\"event\":\"lsm_enforce_shutdown\",\"cgroup_id\":{cg_id},\"attempts_total\":{attempts_total},\"denied_total\":{denied_total},\"killswitch_revoked\":{revoked_applied}}}"
+    );
+    Ok(())
+}
+
+fn write_atomic_ready(path: &Path, content: &str) -> Result<(), Error> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(path, content)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_net_rule_handles_ipv4_ipv6_tcp_and_udp() {
+        let k_tcp = parse_net_rule("127.0.0.1:8080/tcp").unwrap();
+        assert_eq!(k_tcp[18], 4);
+        assert_eq!(k_tcp[19], TCP);
+
+        let k_udp = parse_net_rule("1.1.1.1:53/udp").unwrap();
+        assert_eq!(k_udp[18], 4);
+        assert_eq!(k_udp[19], UDP);
+
+        let k_v6 = parse_net_rule("[::1]:443/udp").unwrap();
+        assert_eq!(k_v6[18], 6);
+        assert_eq!(k_v6[19], UDP);
+    }
+
+    #[test]
+    fn parse_enforce_args_defaults_to_allowlist_mode() {
+        let args: Vec<String> = [
+            "--object",
+            "/tmp/ebpf.o",
+            "--cgroup",
+            "/sys/fs/cgroup/agent",
+            "--net-rule",
+            "127.0.0.1:18080/tcp",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let cfg = parse_enforce_args(&args).unwrap().unwrap();
+        assert_eq!(cfg.net_mode, LSM_NET_MODE_ALLOWLIST);
+        assert_eq!(cfg.net_rules.len(), 1);
+    }
+}
