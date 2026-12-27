@@ -30,10 +30,10 @@ fn emit_git_rerun_hints() {
         .and_then(|s| s.trim().strip_prefix("ref:").map(|r| r.trim().to_string()))
         .filter(|r| !r.is_empty())
     {
-        if let Some(ref_path) = git_path(&ref_name).filter(|p| p.exists()) {
+        if let Some(ref_path) = git_path(&ref_name) {
             println!("cargo:rerun-if-changed={}", ref_path.display());
         }
-        if let Some(packed_refs) = git_path("packed-refs").filter(|p| p.exists()) {
+        if let Some(packed_refs) = git_path("packed-refs") {
             println!("cargo:rerun-if-changed={}", packed_refs.display());
         }
     }
