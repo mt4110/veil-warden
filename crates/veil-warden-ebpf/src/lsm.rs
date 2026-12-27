@@ -115,22 +115,21 @@ fn read_inode_key_from_file(file_ptr: *const u8) -> Option<InodeKey> {
     if LSM_LAYOUT.get(LAYOUT_READY).copied().unwrap_or(0) == 0 {
         return None;
     }
-    let off_file_inode = (LSM_LAYOUT.get(LAYOUT_FILE_INODE).copied().unwrap_or(0) & 0x0fff) as usize;
+    let off_file_inode =
+        (LSM_LAYOUT.get(LAYOUT_FILE_INODE).copied().unwrap_or(0) & 0x0fff) as usize;
     let off_inode_sb = (LSM_LAYOUT.get(LAYOUT_INODE_SB).copied().unwrap_or(0) & 0x0fff) as usize;
     let off_inode_ino = (LSM_LAYOUT.get(LAYOUT_INODE_INO).copied().unwrap_or(0) & 0x0fff) as usize;
     let off_sb_dev = (LSM_LAYOUT.get(LAYOUT_SB_DEV).copied().unwrap_or(0) & 0x0fff) as usize;
 
     // SAFETY: `file_ptr` is a kernel BTF pointer supplied by the LSM hook; offsets are
     // verified against `/sys/kernel/btf/vmlinux` by the userspace loader and bounded to 4 KiB.
-    let inode_ptr = unsafe {
-        bpf_probe_read_kernel(file_ptr.add(off_file_inode) as *const *const u8).ok()?
-    };
+    let inode_ptr =
+        unsafe { bpf_probe_read_kernel(file_ptr.add(off_file_inode) as *const *const u8).ok()? };
     if inode_ptr.is_null() {
         return None;
     }
-    let sb_ptr = unsafe {
-        bpf_probe_read_kernel(inode_ptr.add(off_inode_sb) as *const *const u8).ok()?
-    };
+    let sb_ptr =
+        unsafe { bpf_probe_read_kernel(inode_ptr.add(off_inode_sb) as *const *const u8).ok()? };
     if sb_ptr.is_null() {
         return None;
     }
@@ -163,7 +162,17 @@ pub fn lsm_bprm_check(ctx: LsmContext) -> i32 {
     }
     bump_stat(LSM_STAT_ATTEMPTS);
     if revoked {
-        emit_event(cgroup_id, 0, 0, HOOK_LSM_BPRM, LSM_DENY_EPERM, 0xffff, 0, 0, 0);
+        emit_event(
+            cgroup_id,
+            0,
+            0,
+            HOOK_LSM_BPRM,
+            LSM_DENY_EPERM,
+            0xffff,
+            0,
+            0,
+            0,
+        );
         return LSM_DENY_EPERM;
     }
     let bprm_ptr: *const u8 = ctx.arg(0);
@@ -172,7 +181,9 @@ pub fn lsm_bprm_check(ctx: LsmContext) -> i32 {
     }
     let off_bprm_file = (LSM_LAYOUT.get(LAYOUT_BPRM_FILE).copied().unwrap_or(0) & 0x0fff) as usize;
     // SAFETY: `bprm_ptr` is `struct linux_binprm *` from the kernel LSM hook.
-    let Ok(file_ptr) = (unsafe { bpf_probe_read_kernel(bprm_ptr.add(off_bprm_file) as *const *const u8) }) else {
+    let Ok(file_ptr) =
+        (unsafe { bpf_probe_read_kernel(bprm_ptr.add(off_bprm_file) as *const *const u8) })
+    else {
         return LSM_ALLOW;
     };
     let Some(key) = read_inode_key_from_file(file_ptr) else {

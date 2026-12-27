@@ -44,7 +44,12 @@ fn cgroup_id_of_dir(dir: &Path) -> Result<u64, Error> {
     Ok(fs::metadata(dir)?.ino())
 }
 
-fn attach_lsm_hook(bpf: &mut Ebpf, btf: &Btf, prog_name: &str, hook: &str) -> Result<FdLink, Error> {
+fn attach_lsm_hook(
+    bpf: &mut Ebpf,
+    btf: &Btf,
+    prog_name: &str,
+    hook: &str,
+) -> Result<FdLink, Error> {
     let prog: &mut Lsm = bpf
         .program_mut(prog_name)
         .ok_or_else(|| format!("missing eBPF LSM program `{prog_name}`"))?
@@ -55,10 +60,8 @@ fn attach_lsm_hook(bpf: &mut Ebpf, btf: &Btf, prog_name: &str, hook: &str) -> Re
 }
 
 fn populate_layout(bpf: &mut Ebpf, offsets: KernelLsmOffsets) -> Result<(), Error> {
-    let mut layout = Array::<_, u32>::try_from(
-        bpf.map_mut("LSM_LAYOUT")
-            .ok_or("LSM_LAYOUT map missing")?,
-    )?;
+    let mut layout =
+        Array::<_, u32>::try_from(bpf.map_mut("LSM_LAYOUT").ok_or("LSM_LAYOUT map missing")?)?;
     layout.set(LAYOUT_BPRM_FILE, offsets.bprm_file, 0)?;
     layout.set(LAYOUT_FILE_INODE, offsets.file_inode, 0)?;
     layout.set(LAYOUT_INODE_SB, offsets.inode_sb, 0)?;
@@ -137,7 +140,11 @@ fn count_bpftool_lsm_links() -> Option<usize> {
         return None;
     }
     let text = String::from_utf8_lossy(&out.stdout);
-    Some(text.lines().filter(|l| l.contains("attach_type lsm_mac") || l.contains("tracing")).count())
+    Some(
+        text.lines()
+            .filter(|l| l.contains("attach_type lsm_mac") || l.contains("tracing"))
+            .count(),
+    )
 }
 
 /// Run the full `L-03` Aya eBPF LSM real-kernel verification suite (`veil-warden lsm-bench`).
@@ -252,8 +259,10 @@ pub fn run_lsm_bench(args: &[String]) -> Result<(), Error> {
         let mut bank: Array<_, u32> =
             Array::try_from(bpf.map_mut("LSM_ACTIVE_BANK").ok_or("LSM_ACTIVE_BANK")?)?;
         bank.set(0, 0, 0)?;
-        let mut scoped: HashMap<_, u64, u32> =
-            HashMap::try_from(bpf.map_mut("LSM_SCOPED_CGROUPS").ok_or("LSM_SCOPED_CGROUPS")?)?;
+        let mut scoped: HashMap<_, u64, u32> = HashMap::try_from(
+            bpf.map_mut("LSM_SCOPED_CGROUPS")
+                .ok_or("LSM_SCOPED_CGROUPS")?,
+        )?;
         scoped.insert(cg_id, 1, 0)?;
 
         // Populate both banks identically so 1,000 bank swaps have zero unprotected window.

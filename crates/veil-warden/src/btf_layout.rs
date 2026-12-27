@@ -95,7 +95,10 @@ pub fn parse_lsm_offsets_from_btf(data: &[u8]) -> Result<KernelLsmOffsets, Strin
                     return Err("BTF struct members truncated".into());
                 }
                 if kind == BTF_KIND_STRUCT
-                    && matches!(struct_name, "linux_binprm" | "file" | "inode" | "super_block")
+                    && matches!(
+                        struct_name,
+                        "linux_binprm" | "file" | "inode" | "super_block"
+                    )
                 {
                     for i in 0..vlen {
                         let moff = pos + i * 12;
