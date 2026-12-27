@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: MIT
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+mod btf_layout;
 mod cli;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod decode;
@@ -10,6 +12,8 @@ mod events;
 mod loader;
 #[cfg(target_os = "linux")]
 mod loopback_test;
+#[cfg(target_os = "linux")]
+mod lsm;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod output;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -34,6 +38,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return loopback_test::run(&args[1..]);
         #[cfg(not(target_os = "linux"))]
         return Err("test-loopback requires Linux".into());
+    }
+    if args.first().is_some_and(|arg| arg == "lsm-bench") {
+        #[cfg(target_os = "linux")]
+        return lsm::run_lsm_bench(&args[1..]);
+        #[cfg(not(target_os = "linux"))]
+        return Err("lsm-bench requires Linux with CONFIG_BPF_LSM=y".into());
+    }
+    if args.first().is_some_and(|arg| arg == "__lsm-probe-worker") {
+        #[cfg(target_os = "linux")]
+        return lsm::run_probe_worker(&args[1..]);
+        #[cfg(not(target_os = "linux"))]
+        return Err("__lsm-probe-worker requires Linux".into());
     }
     if args == ["--dry-run"] {
         return dry_run::run();

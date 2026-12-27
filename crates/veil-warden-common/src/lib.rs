@@ -103,6 +103,194 @@ pub fn verdict(mode: u32, protocol: u8, policy_id: u32) -> i32 {
         ALLOW
     }
 }
+
+// === eBPF LSM (KRSI) shared ABI & pure policy decision (`L-03`, `INV-10.3`) ===
+
+pub const LSM_ALLOW: i32 = 0;
+pub const LSM_DENY_EPERM: i32 = -1;
+pub const LSM_MODE_OBSERVE: u32 = 0;
+pub const LSM_MODE_ENFORCE: u32 = 1;
+pub const LSM_POLICY_CAPACITY: u32 = 256;
+pub const LSM_CGROUP_CAPACITY: u32 = 64;
+
+pub const HOOK_LSM_BPRM: u8 = 21;
+pub const HOOK_LSM_FILE_OPEN: u8 = 22;
+pub const HOOK_LSM_SOCKET_CONNECT: u8 = 23;
+
+pub const LSM_STAT_ATTEMPTS: u32 = 0;
+pub const LSM_STAT_DENIED: u32 = 1;
+pub const LSM_STAT_EMITTED: u32 = 2;
+pub const LSM_STAT_RING_DROPPED: u32 = 3;
+pub const LSM_STAT_ENTRIES: u32 = 4;
+
+/// Indices into `LSM_LAYOUT` array populated from kernel BTF at load time.
+pub const LAYOUT_BPRM_FILE: u32 = 0;
+pub const LAYOUT_FILE_INODE: u32 = 1;
+pub const LAYOUT_INODE_SB: u32 = 2;
+pub const LAYOUT_INODE_INO: u32 = 3;
+pub const LAYOUT_SB_DEV: u32 = 4;
+pub const LAYOUT_READY: u32 = 5;
+pub const LAYOUT_ENTRIES: u32 = 6;
+
+/// Kernel `dev_t` encoding (`MKDEV(major, minor) = (major << 20) | minor`).
+pub const fn kernel_dev_t(major: u32, minor: u32) -> u32 {
+    (major << 20) | (minor & 0x000f_ffff)
+}
+
+/// Convert Linux glibc/stat `st_dev` encoding into kernel `super_block->s_dev`.
+pub const fn st_dev_to_kernel_dev_t(st_dev: u64) -> u32 {
+    let major = (((st_dev >> 8) & 0xfff) | ((st_dev >> 32) & !0xfff)) as u32;
+    let minor = ((st_dev & 0xff) | ((st_dev >> 12) & !0xff)) as u32;
+    kernel_dev_t(major, minor)
+}
+
+/// Fixed 16-byte inode key `(kernel s_dev LE, 4B zero pad, i_ino LE)` immune to hardlink/symlink aliasing.
+/// Using `[u8; 16]` directly satisfies `aya::Pod` without any `unsafe` in userspace.
+pub type InodeKey = [u8; 16];
+
+pub const fn inode_key(kernel_dev: u32, ino: u64) -> InodeKey {
+    let d = kernel_dev.to_le_bytes();
+    let i = ino.to_le_bytes();
+    [
+        d[0], d[1], d[2], d[3], 0, 0, 0, 0, i[0], i[1], i[2], i[3], i[4], i[5], i[6], i[7],
+    ]
+}
+
+pub const fn inode_key_dev(key: &InodeKey) -> u32 {
+    u32::from_le_bytes([key[0], key[1], key[2], key[3]])
+}
+
+pub const fn inode_key_ino(key: &InodeKey) -> u64 {
+    u64::from_le_bytes([
+        key[8], key[9], key[10], key[11], key[12], key[13], key[14], key[15],
+    ])
+}
+
+pub const LSM_EVENT_SIZE: usize = 48;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LsmEvent {
+    pub timestamp_ns: u64,
+    pub cgroup_id: u64,
+    pub ino: u64,
+    pub tgid: u32,
+    pub tid: u32,
+    pub dev: u32,
+    pub policy_id: u32,
+    pub port: u16,
+    pub abi_version: u16,
+    pub hook: u8,
+    pub action: u8,
+    pub family: u8,
+    pub protocol: u8,
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<InodeKey>() == 16);
+    assert!(core::mem::size_of::<LsmEvent>() == LSM_EVENT_SIZE);
+    assert!(core::mem::align_of::<LsmEvent>() == 8);
+};
+
+/// Pure LSM decision function shared between eBPF hooks, unit tests, and Kani proofs.
+///
+/// - If `prior_retval != 0`, preserves the upstream LSM denial.
+/// - If `!in_scope`, returns `LSM_ALLOW` (host processes outside scoped cgroups are untouched).
+/// - If `cgroup_revoked`, returns `LSM_DENY_EPERM` (closed-loop Kill-Switch).
+/// - In `LSM_MODE_ENFORCE`:
+///   - `HOOK_LSM_BPRM`: allowlist semantics (`matched_policy_id != 0` => allow, else deny).
+///   - `HOOK_LSM_FILE_OPEN` / `HOOK_LSM_SOCKET_CONNECT`: denylist semantics (`matched_policy_id != 0` => deny).
+pub const fn lsm_verdict(
+    prior_retval: i32,
+    in_scope: bool,
+    cgroup_revoked: bool,
+    mode: u32,
+    hook: u8,
+    matched_policy_id: u32,
+) -> i32 {
+    if prior_retval != 0 {
+        return prior_retval;
+    }
+    if !in_scope {
+        return LSM_ALLOW;
+    }
+    if cgroup_revoked {
+        return LSM_DENY_EPERM;
+    }
+    if mode != LSM_MODE_ENFORCE {
+        return LSM_ALLOW;
+    }
+    match hook {
+        HOOK_LSM_BPRM => {
+            if matched_policy_id != 0 {
+                LSM_ALLOW
+            } else {
+                LSM_DENY_EPERM
+            }
+        }
+        HOOK_LSM_FILE_OPEN | HOOK_LSM_SOCKET_CONNECT => {
+            if matched_policy_id != 0 {
+                LSM_DENY_EPERM
+            } else {
+                LSM_ALLOW
+            }
+        }
+        _ => LSM_ALLOW,
+    }
+}
+
+#[cfg(test)]
+mod lsm_policy_tests {
+    use super::*;
+
+    #[test]
+    fn kernel_dev_conversion_matches_linux_mkdev() {
+        // major=8, minor=2 => glibc st_dev = (8 << 8) | 2 = 0x802; kernel dev_t = (8 << 20) | 2
+        assert_eq!(st_dev_to_kernel_dev_t(0x802), kernel_dev_t(8, 2));
+        // major=259, minor=300 (extended minor > 255)
+        let st_dev: u64 = (259 << 8) | (300 & 0xff) | (((300 >> 8) as u64) << 20);
+        assert_eq!(st_dev_to_kernel_dev_t(st_dev), kernel_dev_t(259, 300));
+    }
+
+    #[test]
+    fn lsm_verdict_enforces_scope_revocation_and_allow_deny_modes() {
+        // Out of scope is always allowed unless prior LSM already denied.
+        assert_eq!(
+            lsm_verdict(0, false, true, LSM_MODE_ENFORCE, HOOK_LSM_BPRM, 0),
+            LSM_ALLOW
+        );
+        assert_eq!(
+            lsm_verdict(-13, false, false, LSM_MODE_ENFORCE, HOOK_LSM_BPRM, 1),
+            -13
+        );
+        // Revoked cgroup in scope denies everything even when allowlisted.
+        assert_eq!(
+            lsm_verdict(0, true, true, LSM_MODE_OBSERVE, HOOK_LSM_BPRM, 1),
+            LSM_DENY_EPERM
+        );
+        // BPRM uses allowlist; FILE_OPEN and SOCKET_CONNECT use denylist.
+        assert_eq!(
+            lsm_verdict(0, true, false, LSM_MODE_ENFORCE, HOOK_LSM_BPRM, 1),
+            LSM_ALLOW
+        );
+        assert_eq!(
+            lsm_verdict(0, true, false, LSM_MODE_ENFORCE, HOOK_LSM_BPRM, 0),
+            LSM_DENY_EPERM
+        );
+        assert_eq!(
+            lsm_verdict(0, true, false, LSM_MODE_ENFORCE, HOOK_LSM_FILE_OPEN, 1),
+            LSM_DENY_EPERM
+        );
+        assert_eq!(
+            lsm_verdict(0, true, false, LSM_MODE_ENFORCE, HOOK_LSM_FILE_OPEN, 0),
+            LSM_ALLOW
+        );
+        assert_eq!(
+            lsm_verdict(0, true, false, LSM_MODE_ENFORCE, HOOK_LSM_SOCKET_CONNECT, 1),
+            LSM_DENY_EPERM
+        );
+    }
+}
 #[cfg(test)]
 mod policy_tests {
     use super::*;
