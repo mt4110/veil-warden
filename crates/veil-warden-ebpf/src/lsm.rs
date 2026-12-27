@@ -20,6 +20,8 @@ use veil_warden_common::*;
 
 const AF_INET: u16 = 2;
 const AF_INET6: u16 = 10;
+const SOCK_STREAM: u16 = 1;
+const SOCK_DGRAM: u16 = 2;
 
 #[map]
 static LSM_EVENTS: RingBuf = RingBuf::with_byte_size(RING_BYTES, 0);
@@ -40,6 +42,10 @@ static LSM_SCOPED_CGROUPS: HashMap<u64, u32> = HashMap::with_max_entries(LSM_CGR
 /// Closed-loop Kill-Switch map: any registered `cgroup_id` is unconditionally denied `-EPERM`.
 #[map]
 static LSM_REVOKED_CGROUPS: HashMap<u64, u32> = HashMap::with_max_entries(LSM_CGROUP_CAPACITY, 0);
+/// Tracks IP `struct socket *` pointers explicitly approved by `lsm_socket_connect`, preventing
+/// inherited or pre-connected sockets from bypassing allowlist enforcement in `lsm_socket_sendmsg`.
+#[map]
+static LSM_APPROVED_SOCKETS: HashMap<u64, u32> = HashMap::with_max_entries(4096, 0);
 
 // Double-buffered policy banks (zero unprotected swap window).
 #[map]
@@ -322,6 +328,34 @@ fn parse_sockaddr(addr_ptr: *const u8, addrlen: i32) -> Result<Option<([u8; 16],
     }
 }
 
+#[inline(always)]
+fn read_socket_protocol(sock_ptr: *const u8) -> Option<u8> {
+    if sock_ptr.is_null() || LSM_LAYOUT.get(LAYOUT_READY).copied().unwrap_or(0) == 0 {
+        return None;
+    }
+    let off_type = (LSM_LAYOUT.get(LAYOUT_SOCKET_TYPE).copied().unwrap_or(0) & 0x0fff) as usize;
+    let sock_type = unsafe { bpf_probe_read_kernel(sock_ptr.add(off_type) as *const u16).ok()? };
+    match sock_type {
+        SOCK_STREAM => Some(TCP),
+        SOCK_DGRAM => Some(UDP),
+        _ => None,
+    }
+}
+
+#[inline(always)]
+fn read_socket_family(sock_ptr: *const u8) -> Option<u16> {
+    if sock_ptr.is_null() || LSM_LAYOUT.get(LAYOUT_READY).copied().unwrap_or(0) == 0 {
+        return None;
+    }
+    let off_sk = (LSM_LAYOUT.get(LAYOUT_SOCKET_SK).copied().unwrap_or(0) & 0x0fff) as usize;
+    let off_fam = (LSM_LAYOUT.get(LAYOUT_SK_FAMILY).copied().unwrap_or(0) & 0x0fff) as usize;
+    let sk_ptr = unsafe { bpf_probe_read_kernel(sock_ptr.add(off_sk) as *const *const u8).ok()? };
+    if sk_ptr.is_null() {
+        return None;
+    }
+    unsafe { bpf_probe_read_kernel(sk_ptr.add(off_fam) as *const u16).ok() }
+}
+
 #[lsm(hook = "socket_connect")]
 pub fn lsm_socket_connect(ctx: LsmContext) -> i32 {
     let retval: i32 = ctx.arg(3);
@@ -334,7 +368,10 @@ pub fn lsm_socket_connect(ctx: LsmContext) -> i32 {
         return LSM_ALLOW;
     }
     bump_stat(LSM_STAT_ATTEMPTS);
+    let sock_ptr: *const u8 = ctx.arg(0);
+    let sock_key = sock_ptr as u64;
     if revoked {
+        let _ = LSM_APPROVED_SOCKETS.remove(&sock_key);
         emit_event(
             cgroup_id,
             0,
@@ -354,6 +391,7 @@ pub fn lsm_socket_connect(ctx: LsmContext) -> i32 {
         Ok(Some(v)) => v,
         Ok(None) => return LSM_ALLOW,
         Err(()) => {
+            let _ = LSM_APPROVED_SOCKETS.remove(&sock_key);
             return fail_closed_error(
                 cgroup_id,
                 HOOK_LSM_SOCKET_CONNECT,
@@ -362,8 +400,17 @@ pub fn lsm_socket_connect(ctx: LsmContext) -> i32 {
             );
         }
     };
+    let Some(protocol) = read_socket_protocol(sock_ptr) else {
+        let _ = LSM_APPROVED_SOCKETS.remove(&sock_key);
+        return fail_closed_error(
+            cgroup_id,
+            HOOK_LSM_SOCKET_CONNECT,
+            LSM_FAIL_CLOSED_REASON_READ_ERR,
+            0,
+        );
+    };
     let (address, family, port) = parsed;
-    let key = rule_key(address, family, port, TCP);
+    let key = rule_key(address, family, port, protocol);
     let mode = LSM_MODE.get(0).copied().unwrap_or(LSM_MODE_ENFORCE);
     let net_mode = LSM_NET_MODE
         .get(0)
@@ -376,6 +423,11 @@ pub fn lsm_socket_connect(ctx: LsmContext) -> i32 {
         unsafe { LSM_NET_DENY_1.get(&key).copied().unwrap_or(0) }
     };
     let decision = lsm_net_verdict(0, true, false, mode, net_mode, matched);
+    if decision == LSM_ALLOW {
+        let _ = LSM_APPROVED_SOCKETS.insert(&sock_key, &1, 0);
+    } else {
+        let _ = LSM_APPROVED_SOCKETS.remove(&sock_key);
+    }
     emit_event(
         cgroup_id,
         0,
@@ -385,12 +437,13 @@ pub fn lsm_socket_connect(ctx: LsmContext) -> i32 {
         matched,
         port,
         family,
-        TCP,
+        protocol,
     );
     decision
 }
 
-/// Enforces destination policy on unconnected datagrams (UDP/DNS:53/QUIC:443 via `sendto`/`sendmsg`).
+/// Enforces destination policy on both unconnected datagrams (UDP/DNS:53/QUIC:443) and
+/// destination-less sends on inherited/pre-connected IP sockets in allowlist mode.
 #[lsm(hook = "socket_sendmsg")]
 pub fn lsm_socket_sendmsg(ctx: LsmContext) -> i32 {
     let retval: i32 = ctx.arg(3);
@@ -402,7 +455,10 @@ pub fn lsm_socket_sendmsg(ctx: LsmContext) -> i32 {
     if !in_scope {
         return LSM_ALLOW;
     }
+    let sock_ptr: *const u8 = ctx.arg(0);
+    let sock_key = sock_ptr as u64;
     if revoked {
+        let _ = LSM_APPROVED_SOCKETS.remove(&sock_key);
         bump_stat(LSM_STAT_ATTEMPTS);
         emit_event(
             cgroup_id,
@@ -443,8 +499,44 @@ pub fn lsm_socket_sendmsg(ctx: LsmContext) -> i32 {
             UDP,
         );
     };
+    let mode = LSM_MODE.get(0).copied().unwrap_or(LSM_MODE_ENFORCE);
+    let net_mode = LSM_NET_MODE
+        .get(0)
+        .copied()
+        .unwrap_or(LSM_NET_MODE_DENYLIST);
     if msg_name.is_null() || msg_namelen <= 0 {
-        // Connected socket send (destination already checked in `socket_connect`).
+        // Connected/destination-less send: in allowlist mode, IP sockets MUST have been
+        // explicitly approved by `lsm_socket_connect` (blocks pre-connected/inherited sockets).
+        if mode == LSM_MODE_ENFORCE && net_mode == LSM_NET_MODE_ALLOWLIST {
+            let Some(sa_family) = read_socket_family(sock_ptr) else {
+                return fail_closed_error(
+                    cgroup_id,
+                    HOOK_LSM_SOCKET_SENDMSG,
+                    LSM_FAIL_CLOSED_REASON_READ_ERR,
+                    0,
+                );
+            };
+            if sa_family == AF_INET || sa_family == AF_INET6 {
+                let approved = unsafe { LSM_APPROVED_SOCKETS.get(&sock_key).copied().unwrap_or(0) };
+                if approved == 0 {
+                    bump_stat(LSM_STAT_ATTEMPTS);
+                    let proto = read_socket_protocol(sock_ptr).unwrap_or(0);
+                    let fam = if sa_family == AF_INET { 4 } else { 6 };
+                    emit_event(
+                        cgroup_id,
+                        0,
+                        0,
+                        HOOK_LSM_SOCKET_SENDMSG,
+                        LSM_DENY_EPERM,
+                        0,
+                        0,
+                        fam,
+                        proto,
+                    );
+                    return LSM_DENY_EPERM;
+                }
+            }
+        }
         return LSM_ALLOW;
     }
     let parsed = match parse_sockaddr(msg_name, msg_namelen) {
@@ -459,14 +551,17 @@ pub fn lsm_socket_sendmsg(ctx: LsmContext) -> i32 {
             );
         }
     };
+    let Some(protocol) = read_socket_protocol(sock_ptr) else {
+        return fail_closed_error(
+            cgroup_id,
+            HOOK_LSM_SOCKET_SENDMSG,
+            LSM_FAIL_CLOSED_REASON_READ_ERR,
+            0,
+        );
+    };
     let (address, family, port) = parsed;
     bump_stat(LSM_STAT_ATTEMPTS);
-    let key = rule_key(address, family, port, UDP);
-    let mode = LSM_MODE.get(0).copied().unwrap_or(LSM_MODE_ENFORCE);
-    let net_mode = LSM_NET_MODE
-        .get(0)
-        .copied()
-        .unwrap_or(LSM_NET_MODE_DENYLIST);
+    let key = rule_key(address, family, port, protocol);
     let bank = LSM_ACTIVE_BANK.get(0).copied().unwrap_or(0);
     let matched = if bank == 0 {
         unsafe { LSM_NET_DENY_0.get(&key).copied().unwrap_or(0) }
@@ -483,7 +578,7 @@ pub fn lsm_socket_sendmsg(ctx: LsmContext) -> i32 {
         matched,
         port,
         family,
-        UDP,
+        protocol,
     );
     decision
 }

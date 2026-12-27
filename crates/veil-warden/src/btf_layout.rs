@@ -27,6 +27,9 @@ pub struct KernelLsmOffsets {
     pub inode_sb: u32,
     pub inode_ino: u32,
     pub sb_dev: u32,
+    pub socket_type: u32,
+    pub socket_sk: u32,
+    pub sk_family: u32,
 }
 
 fn read_u16_le(buf: &[u8], off: usize) -> Option<u16> {
@@ -75,6 +78,9 @@ pub fn parse_lsm_offsets_from_btf(data: &[u8]) -> Result<KernelLsmOffsets, Strin
     let mut inode_sb = None;
     let mut inode_ino = None;
     let mut sb_dev = None;
+    let mut socket_type = None;
+    let mut socket_sk = None;
+    let mut sk_family = None;
 
     let mut pos = 0usize;
     while pos + 12 <= types.len() {
@@ -97,7 +103,12 @@ pub fn parse_lsm_offsets_from_btf(data: &[u8]) -> Result<KernelLsmOffsets, Strin
                 if kind == BTF_KIND_STRUCT
                     && matches!(
                         struct_name,
-                        "linux_binprm" | "file" | "inode" | "super_block"
+                        "linux_binprm"
+                            | "file"
+                            | "inode"
+                            | "super_block"
+                            | "socket"
+                            | "sock_common"
                     )
                 {
                     for i in 0..vlen {
@@ -120,6 +131,9 @@ pub fn parse_lsm_offsets_from_btf(data: &[u8]) -> Result<KernelLsmOffsets, Strin
                             ("inode", "i_sb") => inode_sb = Some(byte_offset),
                             ("inode", "i_ino") => inode_ino = Some(byte_offset),
                             ("super_block", "s_dev") => sb_dev = Some(byte_offset),
+                            ("socket", "type") => socket_type = Some(byte_offset),
+                            ("socket", "sk") => socket_sk = Some(byte_offset),
+                            ("sock_common", "skc_family") => sk_family = Some(byte_offset),
                             _ => {}
                         }
                     }
@@ -139,6 +153,9 @@ pub fn parse_lsm_offsets_from_btf(data: &[u8]) -> Result<KernelLsmOffsets, Strin
             && inode_sb.is_some()
             && inode_ino.is_some()
             && sb_dev.is_some()
+            && socket_type.is_some()
+            && socket_sk.is_some()
+            && sk_family.is_some()
         {
             break;
         }
@@ -150,6 +167,9 @@ pub fn parse_lsm_offsets_from_btf(data: &[u8]) -> Result<KernelLsmOffsets, Strin
         inode_sb: inode_sb.ok_or("BTF missing inode.i_sb")?,
         inode_ino: inode_ino.ok_or("BTF missing inode.i_ino")?,
         sb_dev: sb_dev.ok_or("BTF missing super_block.s_dev")?,
+        socket_type: socket_type.ok_or("BTF missing socket.type")?,
+        socket_sk: socket_sk.ok_or("BTF missing socket.sk")?,
+        sk_family: sk_family.ok_or("BTF missing sock_common.skc_family")?,
     })
 }
 

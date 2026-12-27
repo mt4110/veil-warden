@@ -67,6 +67,9 @@ pub(crate) fn populate_layout(bpf: &mut Ebpf, offsets: KernelLsmOffsets) -> Resu
     layout.set(LAYOUT_INODE_SB, offsets.inode_sb, 0)?;
     layout.set(LAYOUT_INODE_INO, offsets.inode_ino, 0)?;
     layout.set(LAYOUT_SB_DEV, offsets.sb_dev, 0)?;
+    layout.set(LAYOUT_SOCKET_TYPE, offsets.socket_type, 0)?;
+    layout.set(LAYOUT_SOCKET_SK, offsets.socket_sk, 0)?;
+    layout.set(LAYOUT_SK_FAMILY, offsets.sk_family, 0)?;
     layout.set(LAYOUT_READY, 1, 0)?;
     Ok(())
 }

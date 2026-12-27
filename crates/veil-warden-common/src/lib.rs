@@ -139,7 +139,10 @@ pub const LAYOUT_INODE_SB: u32 = 2;
 pub const LAYOUT_INODE_INO: u32 = 3;
 pub const LAYOUT_SB_DEV: u32 = 4;
 pub const LAYOUT_READY: u32 = 5;
-pub const LAYOUT_ENTRIES: u32 = 6;
+pub const LAYOUT_SOCKET_TYPE: u32 = 6;
+pub const LAYOUT_SOCKET_SK: u32 = 7;
+pub const LAYOUT_SK_FAMILY: u32 = 8;
+pub const LAYOUT_ENTRIES: u32 = 9;
 
 /// Kernel `dev_t` encoding (`MKDEV(major, minor) = (major << 20) | minor`).
 pub const fn kernel_dev_t(major: u32, minor: u32) -> u32 {
