@@ -125,6 +125,7 @@ pub const LSM_NET_MODE_ALLOWLIST: u32 = 1;
 pub const LSM_FAIL_CLOSED_REASON_LAYOUT: u32 = 0xfffe;
 pub const LSM_FAIL_CLOSED_REASON_READ_ERR: u32 = 0xfffd;
 pub const LSM_PTRACE_POLICY_ID: u32 = 0xfffc;
+pub const LSM_ABSTRACT_UNIX_POLICY_ID: u32 = 0xfffb;
 
 pub const LSM_STAT_ATTEMPTS: u32 = 0;
 pub const LSM_STAT_DENIED: u32 = 1;

@@ -121,6 +121,24 @@ pub fn run_probe_worker(args: &[String]) -> Result<(), Error> {
                 Err(_) => std::process::exit(20),
             }
         }
+        "connect_abstract_unix" => {
+            use std::os::linux::net::SocketAddrExt;
+            use std::os::unix::net::{SocketAddr as UnixAddr, UnixStream};
+            let addr = UnixAddr::from_abstract_name(target.as_bytes())?;
+            match UnixStream::connect_addr(&addr) {
+                Ok(_) => std::process::exit(0),
+                Err(e) if e.raw_os_error() == Some(1) => std::process::exit(1), // EPERM
+                Err(_) => std::process::exit(20),
+            }
+        }
+        "connect_fs_unix" => {
+            use std::os::unix::net::UnixStream;
+            match UnixStream::connect(target) {
+                Ok(_) => std::process::exit(0),
+                Err(e) if e.raw_os_error() == Some(1) => std::process::exit(1), // EPERM
+                Err(_) => std::process::exit(20),
+            }
+        }
         _ => Err("unknown probe worker action".into()),
     }
 }

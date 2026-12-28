@@ -2,7 +2,7 @@
 use crate::cli::{Mode, Options};
 use crate::scope;
 use aya::{
-    Ebpf,
+    Ebpf, EbpfLoader,
     maps::PerCpuArray,
     programs::{CgroupAttachMode, CgroupSkb, CgroupSkbAttachType, links::FdLink},
 };
@@ -59,6 +59,20 @@ pub(crate) fn load_ebpf(path: &std::path::Path) -> Result<Ebpf, Box<dyn std::err
         return Err("eBPF object must exist as a non-symlink regular file".into());
     }
     Ok(Ebpf::load_file(path)?)
+}
+
+pub(crate) fn load_ebpf_with_pinned_maps(
+    path: &std::path::Path,
+    pinned_maps: &[(&str, &std::path::Path)],
+) -> Result<Ebpf, Box<dyn std::error::Error>> {
+    if !crate::cli::is_regular_non_symlink(path) {
+        return Err("eBPF object must exist as a non-symlink regular file".into());
+    }
+    let mut loader = EbpfLoader::new();
+    for &(name, pin_path) in pinned_maps {
+        loader.map_pin_path(name, pin_path);
+    }
+    Ok(loader.load_file(path)?)
 }
 
 fn observe(
