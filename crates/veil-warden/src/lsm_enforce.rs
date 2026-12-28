@@ -15,6 +15,7 @@ use crate::lsm::{
 use aya::{
     Btf,
     maps::{Array, HashMap, PerCpuArray},
+    programs::links::{FdLink, PinnedLink},
 };
 use std::fs;
 use std::net::IpAddr;
@@ -40,7 +41,10 @@ Options:
   --presign-list PATH             Newline-delimited verified executable list (from veil-presign)
   --kill-flag-file PATH           If this file exists, immediately revoke cgroup in kernel
   --duration-secs N               Run for N seconds then cleanly detach (omit to run until SIGINT/SIGTERM)
-  --ready-file PATH               Write JSON readiness metadata once all 5 LSM hooks are attached";
+  --ready-file PATH               Write JSON readiness metadata once all 5 LSM hooks are attached
+  --pin-dir PATH                  Pin all 5 LSM links under bpffs (/sys/fs/bpf/...) for zero-window handoff
+  --keep-pinned-on-exit           Keep pinned LSM links active in kernel on exit (requires --pin-dir)
+  --unpin-only                    Remove pinned LSM links under --pin-dir and exit cleanly";
 
 #[derive(Debug, Clone)]
 pub struct LsmEnforceConfig {
@@ -53,6 +57,9 @@ pub struct LsmEnforceConfig {
     pub kill_flag_file: Option<PathBuf>,
     pub duration_secs: Option<u64>,
     pub ready_file: Option<PathBuf>,
+    pub pin_dir: Option<PathBuf>,
+    pub keep_pinned_on_exit: bool,
+    pub unpin_only: bool,
 }
 
 pub fn parse_net_rule(spec: &str) -> Result<RuleKey, Error> {
@@ -98,6 +105,9 @@ pub fn parse_enforce_args(args: &[String]) -> Result<Option<LsmEnforceConfig>, E
     let mut kill_flag_file = None;
     let mut duration_secs = None;
     let mut ready_file = None;
+    let mut pin_dir = None;
+    let mut keep_pinned_on_exit = false;
+    let mut unpin_only = false;
 
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
@@ -144,8 +154,40 @@ pub fn parse_enforce_args(args: &[String]) -> Result<Option<LsmEnforceConfig>, E
             "--ready-file" => {
                 ready_file = Some(PathBuf::from(iter.next().ok_or("missing --ready-file")?));
             }
+            "--pin-dir" => {
+                pin_dir = Some(PathBuf::from(iter.next().ok_or("missing --pin-dir")?));
+            }
+            "--keep-pinned-on-exit" => {
+                keep_pinned_on_exit = true;
+            }
+            "--unpin-only" => {
+                unpin_only = true;
+            }
             other => return Err(format!("unknown lsm enforce flag `{other}`").into()),
         }
+    }
+
+    if keep_pinned_on_exit && pin_dir.is_none() {
+        return Err("--keep-pinned-on-exit requires --pin-dir PATH".into());
+    }
+    if unpin_only {
+        if pin_dir.is_none() {
+            return Err("--unpin-only requires --pin-dir PATH".into());
+        }
+        return Ok(Some(LsmEnforceConfig {
+            object: object.unwrap_or_default(),
+            cgroup_dir: cgroup_dir.unwrap_or_default(),
+            net_mode,
+            allow_exec_paths,
+            deny_file_paths,
+            net_rules,
+            kill_flag_file,
+            duration_secs,
+            ready_file,
+            pin_dir,
+            keep_pinned_on_exit: false,
+            unpin_only: true,
+        }));
     }
 
     let object = object.ok_or("lsm enforce requires --object PATH")?;
@@ -160,13 +202,143 @@ pub fn parse_enforce_args(args: &[String]) -> Result<Option<LsmEnforceConfig>, E
         kill_flag_file,
         duration_secs,
         ready_file,
+        pin_dir,
+        keep_pinned_on_exit,
+        unpin_only: false,
     }))
+}
+
+const LSM_PIN_PREFIXES: [&str; 5] = [
+    "lsm_bprm",
+    "lsm_file",
+    "lsm_connect",
+    "lsm_sendmsg",
+    "lsm_ptrace",
+];
+
+enum OwnedLsmLink {
+    Unpinned(FdLink),
+    Pinned(PinnedLink),
+}
+
+impl OwnedLsmLink {
+    fn finish(self, keep_pinned: bool) {
+        match self {
+            Self::Unpinned(link) => drop(link),
+            Self::Pinned(pinned) => {
+                if keep_pinned {
+                    // Leave bpffs link pinned for zero-window graceful restart;
+                    // dropping PinnedLink does not unlink the bpffs entry.
+                    drop(pinned);
+                } else if let Err(err) = pinned.unpin() {
+                    eprintln!("veil-warden: failed to unpin lsm link on exit: {err}");
+                }
+            }
+        }
+    }
+}
+
+fn is_lsm_pin_name(name: &str) -> bool {
+    LSM_PIN_PREFIXES
+        .iter()
+        .any(|p| name == *p || name.starts_with(&format!("{p}_")))
+}
+
+fn pin_lsm_links_with_handoff(
+    pin_dir: &Path,
+    links: [(&str, FdLink); 5],
+) -> Result<[OwnedLsmLink; 5], Error> {
+    let _dir_fd = crate::scope::open_or_create_pin_dir(pin_dir)?;
+    let pid = std::process::id();
+    let mut pinned: Vec<(PathBuf, PinnedLink)> = Vec::with_capacity(5);
+    let mut current_names: Vec<String> = Vec::with_capacity(5);
+
+    // Pin all 5 newly attached LSM links with generation suffix BEFORE retiring
+    // any stale pins from a prior instance (zero unprotected window).
+    for (prefix, link) in links {
+        let name = format!("{prefix}_{pid}");
+        let path = pin_dir.join(&name);
+        match link.pin(&path) {
+            Ok(p) => {
+                pinned.push((path, p));
+                current_names.push(name);
+            }
+            Err(e) => {
+                for (rollback_path, p) in pinned {
+                    if let Err(unpin_err) = p.unpin() {
+                        eprintln!(
+                            "veil-warden: rollback unpin failed for {}: {unpin_err}",
+                            rollback_path.display()
+                        );
+                    }
+                }
+                return Err(e.into());
+            }
+        }
+    }
+
+    // All 5 new links are attached and pinned; safely retire stale pins.
+    if let Ok(entries) = fs::read_dir(pin_dir) {
+        for entry in entries.flatten() {
+            let fname = entry.file_name();
+            let Some(s) = fname.to_str() else {
+                continue;
+            };
+            if is_lsm_pin_name(s)
+                && !current_names.iter().any(|cur| cur == s)
+                && let Err(err) = fs::remove_file(entry.path())
+            {
+                eprintln!(
+                    "veil-warden: failed to remove stale lsm pin {}: {err}",
+                    entry.path().display()
+                );
+            }
+        }
+    }
+
+    let mut iter = pinned.into_iter().map(|(_, p)| OwnedLsmLink::Pinned(p));
+    Ok([
+        iter.next().unwrap(),
+        iter.next().unwrap(),
+        iter.next().unwrap(),
+        iter.next().unwrap(),
+        iter.next().unwrap(),
+    ])
+}
+
+fn unpin_lsm_dir(pin_dir: &Path) -> Result<usize, Error> {
+    crate::scope::validate_pin_dir(pin_dir)?;
+    if !pin_dir.exists() {
+        return Ok(0);
+    }
+    let mut removed = 0usize;
+    for entry in fs::read_dir(pin_dir)?.flatten() {
+        let fname = entry.file_name();
+        let Some(s) = fname.to_str() else {
+            continue;
+        };
+        if is_lsm_pin_name(s) {
+            fs::remove_file(entry.path())?;
+            removed += 1;
+        }
+    }
+    let _ = fs::remove_dir(pin_dir);
+    Ok(removed)
 }
 
 pub fn run_lsm_enforce(args: &[String]) -> Result<(), Error> {
     let Some(cfg) = parse_enforce_args(args)? else {
         return Ok(());
     };
+    if cfg.unpin_only {
+        let dir = cfg.pin_dir.as_ref().ok_or("missing --pin-dir")?;
+        let removed = unpin_lsm_dir(dir)?;
+        println!(
+            "{{\"event\":\"lsm_unpin_only\",\"pin_dir\":\"{}\",\"removed_links\":{removed}}}",
+            dir.display()
+        );
+        return Ok(());
+    }
     let active_lsm = check_bpf_lsm_preflight()?;
     let offsets = load_kernel_lsm_offsets()?;
     let cg_id = cgroup_id_of_dir(&cfg.cgroup_dir)?;
@@ -226,8 +398,29 @@ pub fn run_lsm_enforce(args: &[String]) -> Result<(), Error> {
         "ptrace_access_check",
     )?;
 
+    let owned_links: [OwnedLsmLink; 5] = if let Some(pin_dir) = &cfg.pin_dir {
+        pin_lsm_links_with_handoff(
+            pin_dir,
+            [
+                ("lsm_bprm", link_bprm),
+                ("lsm_file", link_file),
+                ("lsm_connect", link_conn),
+                ("lsm_sendmsg", link_send),
+                ("lsm_ptrace", link_ptrace),
+            ],
+        )?
+    } else {
+        [
+            OwnedLsmLink::Unpinned(link_bprm),
+            OwnedLsmLink::Unpinned(link_file),
+            OwnedLsmLink::Unpinned(link_conn),
+            OwnedLsmLink::Unpinned(link_send),
+            OwnedLsmLink::Unpinned(link_ptrace),
+        ]
+    };
+
     let ready_json = format!(
-        "{{\"mode\":\"enforce\",\"fail_closed\":true,\"active_lsm\":\"{active_lsm}\",\"cgroup_id\":{cg_id},\"hooks\":5,\"net_mode\":\"{}\",\"allow_exec_count\":{},\"deny_file_count\":{},\"net_rule_count\":{}}}\n",
+        "{{\"mode\":\"enforce\",\"fail_closed\":true,\"active_lsm\":\"{active_lsm}\",\"cgroup_id\":{cg_id},\"hooks\":5,\"net_mode\":\"{}\",\"allow_exec_count\":{},\"deny_file_count\":{},\"net_rule_count\":{},\"pinned\":{},\"keep_pinned_on_exit\":{}}}\n",
         if cfg.net_mode == LSM_NET_MODE_ALLOWLIST {
             "allowlist"
         } else {
@@ -236,6 +429,8 @@ pub fn run_lsm_enforce(args: &[String]) -> Result<(), Error> {
         cfg.allow_exec_paths.len(),
         cfg.deny_file_paths.len(),
         cfg.net_rules.len(),
+        cfg.pin_dir.is_some(),
+        cfg.keep_pinned_on_exit,
     );
     if let Some(rf) = &cfg.ready_file {
         write_atomic_ready(rf, &ready_json)?;
@@ -273,15 +468,19 @@ pub fn run_lsm_enforce(args: &[String]) -> Result<(), Error> {
     let denied_total: u64 = stats_map.get(&LSM_STAT_DENIED, 0)?.iter().copied().sum();
     let attempts_total: u64 = stats_map.get(&LSM_STAT_ATTEMPTS, 0)?.iter().copied().sum();
 
-    drop(link_bprm);
-    drop(link_file);
-    drop(link_conn);
-    drop(link_send);
-    drop(link_ptrace);
+    for link in owned_links {
+        link.finish(cfg.keep_pinned_on_exit);
+    }
+    if !cfg.keep_pinned_on_exit
+        && let Some(pin_dir) = &cfg.pin_dir
+    {
+        let _ = fs::remove_dir(pin_dir);
+    }
     drop(bpf);
 
     println!(
-        "{{\"event\":\"lsm_enforce_shutdown\",\"cgroup_id\":{cg_id},\"attempts_total\":{attempts_total},\"denied_total\":{denied_total},\"killswitch_revoked\":{revoked_applied}}}"
+        "{{\"event\":\"lsm_enforce_shutdown\",\"cgroup_id\":{cg_id},\"attempts_total\":{attempts_total},\"denied_total\":{denied_total},\"killswitch_revoked\":{revoked_applied},\"kept_pinned\":{}}}",
+        cfg.keep_pinned_on_exit
     );
     Ok(())
 }
@@ -331,5 +530,49 @@ mod tests {
         let cfg = parse_enforce_args(&args).unwrap().unwrap();
         assert_eq!(cfg.net_mode, LSM_NET_MODE_ALLOWLIST);
         assert_eq!(cfg.net_rules.len(), 1);
+        assert!(cfg.pin_dir.is_none());
+        assert!(!cfg.keep_pinned_on_exit);
+    }
+
+    #[test]
+    fn parse_enforce_args_supports_pin_handoff_and_rejects_keep_without_pin_dir() {
+        let bad: Vec<String> = [
+            "--object",
+            "/tmp/ebpf.o",
+            "--cgroup",
+            "/sys/fs/cgroup/agent",
+            "--keep-pinned-on-exit",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        assert!(parse_enforce_args(&bad).is_err());
+
+        let ok: Vec<String> = [
+            "--object",
+            "/tmp/ebpf.o",
+            "--cgroup",
+            "/sys/fs/cgroup/agent",
+            "--pin-dir",
+            "/sys/fs/bpf/veil-warden-lsm",
+            "--keep-pinned-on-exit",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let cfg = parse_enforce_args(&ok).unwrap().unwrap();
+        assert_eq!(
+            cfg.pin_dir.as_deref(),
+            Some(Path::new("/sys/fs/bpf/veil-warden-lsm"))
+        );
+        assert!(cfg.keep_pinned_on_exit);
+        assert!(!cfg.unpin_only);
+
+        let unpin: Vec<String> = ["--unpin-only", "--pin-dir", "/sys/fs/bpf/veil-warden-lsm"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let cfg_u = parse_enforce_args(&unpin).unwrap().unwrap();
+        assert!(cfg_u.unpin_only);
     }
 }
