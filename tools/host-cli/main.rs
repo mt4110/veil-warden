@@ -589,7 +589,8 @@ fn main() -> Result {
     if env::consts::OS != "macos" || env::consts::ARCH != "aarch64" {
         return Err("Host CLI requires an Apple Silicon Mac".into());
     }
-    let (language, show_help, show_version, args) = parse_invocation(env::args().skip(1).collect())?;
+    let (language, show_help, show_version, args) =
+        parse_invocation(env::args().skip(1).collect())?;
     if show_version {
         println!("{}", version_string());
         return Ok(());
