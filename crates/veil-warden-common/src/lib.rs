@@ -415,3 +415,121 @@ mod policy_tests {
         }
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn kani_rule_key_roundtrip_and_layout() {
+        let addr: [u8; 16] = kani::any();
+        let family: u8 = kani::any();
+        let port: u16 = kani::any();
+        let protocol: u8 = kani::any();
+
+        let key = rule_key(addr, family, port, protocol);
+
+        // Port little-endian bytes and protocol byte never alias or corrupt each other.
+        let port_bytes = port.to_le_bytes();
+        assert!(key[16] == port_bytes[0]);
+        assert!(key[17] == port_bytes[1]);
+        assert!(key[19] == protocol);
+
+        let is_v4_mapped_v6 = family == 6
+            && addr[0] == 0
+            && addr[1] == 0
+            && addr[2] == 0
+            && addr[3] == 0
+            && addr[4] == 0
+            && addr[5] == 0
+            && addr[6] == 0
+            && addr[7] == 0
+            && addr[8] == 0
+            && addr[9] == 0
+            && addr[10] == 255
+            && addr[11] == 255;
+
+        if is_v4_mapped_v6 {
+            assert!(key[18] == 4);
+            assert!(key[0] == addr[12]);
+            assert!(key[1] == addr[13]);
+            assert!(key[2] == addr[14]);
+            assert!(key[3] == addr[15]);
+            let mut i = 4;
+            while i < 16 {
+                assert!(key[i] == 0);
+                i += 1;
+            }
+            let mut v4 = [0u8; 16];
+            v4[0] = addr[12];
+            v4[1] = addr[13];
+            v4[2] = addr[14];
+            v4[3] = addr[15];
+            assert!(key == rule_key(v4, 4, port, protocol));
+        } else {
+            assert!(key[18] == family);
+            let mut i = 0;
+            while i < 16 {
+                assert!(key[i] == addr[i]);
+                i += 1;
+            }
+        }
+    }
+
+    #[kani::proof]
+    fn kani_dev_encoding_and_lsm_verdict_invariants() {
+        // Inode key roundtrip and zero-padding invariant.
+        let dev: u32 = kani::any();
+        let ino: u64 = kani::any();
+        let ikey = inode_key(dev, ino);
+        assert!(inode_key_dev(&ikey) == dev);
+        assert!(inode_key_ino(&ikey) == ino);
+        assert!(ikey[4] == 0 && ikey[5] == 0 && ikey[6] == 0 && ikey[7] == 0);
+
+        // kernel_dev_t bit packing preserves minor in low 20 bits and major in high 12 bits.
+        let major: u32 = kani::any();
+        let minor: u32 = kani::any();
+        kani::assume(major <= 0xfff);
+        kani::assume(minor <= 0x000f_ffff);
+        let packed = kernel_dev_t(major, minor);
+        assert!((packed >> 20) == major);
+        assert!((packed & 0x000f_ffff) == minor);
+
+        // Core cgroup egress verdict invariants.
+        let mode: u32 = kani::any();
+        let protocol: u8 = kani::any();
+        let policy_id: u32 = kani::any();
+        let v = verdict(mode, protocol, policy_id);
+        assert!(ALLOW == 1 && DENY == 0);
+        if mode == ENFORCE && (protocol == TCP || protocol == UDP) && policy_id != 0 {
+            assert!(v == DENY);
+        } else {
+            assert!(v == ALLOW);
+        }
+
+        // Core LSM verdict invariants: prior denial preserved, out-of-scope untouched,
+        // revoked cgroup always denied, ptrace denied in enforce mode.
+        let prior: i32 = kani::any();
+        let in_scope: bool = kani::any();
+        let revoked: bool = kani::any();
+        let lsm_mode: u32 = kani::any();
+        let hook: u8 = kani::any();
+        let matched: u32 = kani::any();
+        let lv = lsm_verdict(prior, in_scope, revoked, lsm_mode, hook, matched);
+        if prior != 0 {
+            assert!(lv == prior);
+        } else if !in_scope {
+            assert!(lv == LSM_ALLOW);
+        } else if revoked {
+            assert!(lv == LSM_DENY_EPERM);
+        } else if lsm_mode != LSM_MODE_ENFORCE {
+            assert!(lv == LSM_ALLOW);
+        } else if hook == HOOK_LSM_PTRACE_ACCESS_CHECK {
+            assert!(lv == LSM_DENY_EPERM);
+        }
+
+        // Fail-closed error helper denies in enforce mode.
+        assert!(lsm_fail_closed_on_error(LSM_MODE_ENFORCE) == LSM_DENY_EPERM);
+        assert!(lsm_fail_closed_on_error(LSM_MODE_OBSERVE) == LSM_ALLOW);
+    }
+}

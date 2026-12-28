@@ -8,6 +8,8 @@ mod diagnose;
 mod dry_run;
 #[cfg(target_os = "linux")]
 mod events;
+#[cfg(kani)]
+mod kani_proofs;
 #[cfg(target_os = "linux")]
 mod loader;
 #[cfg(target_os = "linux")]

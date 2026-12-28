@@ -39,30 +39,35 @@ pub fn validate_scope(scope: &str) -> Result<(), &'static str> {
     if !scope.starts_with('/') || scope.len() > 1024 || scope.ends_with('/') {
         return Err("invalid cgroup path / cgroupパスが不正です");
     }
-    let components: Vec<_> = scope[1..].split('/').collect();
-    if components.iter().any(|c| {
-        c.is_empty()
-            || *c == "."
-            || *c == ".."
+    let mut leaf = "";
+    for c in scope[1..].split('/') {
+        if c.is_empty()
+            || c == "."
+            || c == ".."
             || !c
                 .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"_.@:-".contains(&b))
-    }) {
-        return Err("unsupported cgroup path / 未対応のcgroupパスです");
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'@' | b':' | b'-'))
+        {
+            return Err("unsupported cgroup path / 未対応のcgroupパスです");
+        }
+        leaf = c;
     }
-    let leaf = components.last().ok_or("empty scope")?;
+    if leaf.is_empty() {
+        return Err("empty scope");
+    }
     if !leaf.ends_with(".service") && scope != TEST_SCOPE {
         return Err(
             "select one service, not a parent slice / 親sliceではなく1サービスを指定してください",
         );
     }
-    if components.iter().any(|c| {
-        matches!(*c, "ssh.service" | "sshd.service" | "init.scope")
+    for c in scope[1..].split('/') {
+        if matches!(c, "ssh.service" | "sshd.service" | "init.scope")
             || c.starts_with("veil-warden")
             || c.starts_with("ssh@")
             || c.starts_with("sshd@")
-    }) {
-        return Err("management/self scope is excluded / 管理経路・自身は対象外です");
+        {
+            return Err("management/self scope is excluded / 管理経路・自身は対象外です");
+        }
     }
     Ok(())
 }
