@@ -1,12 +1,23 @@
 // SPDX-License-Identifier: MIT
 use std::net::IpAddr;
 use veil_warden_common::{RuleKey, TCP, UDP, rule_key};
-pub fn parse_protocol(proto: &str) -> Result<u8, Box<dyn std::error::Error>> {
-    match proto {
-        "tcp" | "TCP" => Ok(TCP),
-        "udp" | "UDP" => Ok(UDP),
-        _ => Err("protocol must be tcp or udp".into()),
+pub fn parse_protocol_bytes(proto: &[u8]) -> Result<u8, &'static str> {
+    if proto.len() == 3 {
+        if (proto[0] == b't' && proto[1] == b'c' && proto[2] == b'p')
+            || (proto[0] == b'T' && proto[1] == b'C' && proto[2] == b'P')
+        {
+            return Ok(TCP);
+        }
+        if (proto[0] == b'u' && proto[1] == b'd' && proto[2] == b'p')
+            || (proto[0] == b'U' && proto[1] == b'D' && proto[2] == b'P')
+        {
+            return Ok(UDP);
+        }
     }
+    Err("protocol must be tcp or udp")
+}
+pub fn parse_protocol(proto: &str) -> Result<u8, Box<dyn std::error::Error>> {
+    parse_protocol_bytes(proto.as_bytes()).map_err(Into::into)
 }
 pub fn protocol_name(k: &RuleKey) -> &'static str {
     if k[19] == UDP { "udp" } else { "tcp" }

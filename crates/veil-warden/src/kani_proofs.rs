@@ -2,9 +2,23 @@
 //! Production-direct Kani formal verification harnesses for `veil-warden`.
 
 use crate::btf_layout::parse_btf_sections;
-use crate::policy::parse_protocol;
-use crate::scope::validate_scope;
+use crate::policy::parse_protocol_bytes;
+use crate::scope::validate_scope_bytes;
 use veil_warden_common::{TCP, UDP};
+
+fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
 
 #[kani::proof]
 fn kani_btf_header_validation_fail_closed() {
@@ -57,6 +71,7 @@ fn kani_btf_header_validation_fail_closed() {
 }
 
 #[kani::proof]
+#[kani::unwind(40)]
 fn kani_scope_and_protocol_fail_closed() {
     // 1. Protocol parser: only exact tcp/TCP/udp/UDP succeed on bounded symbolic ASCII.
     let p_buf: [u8; 4] = kani::any();
@@ -67,11 +82,11 @@ fn kani_scope_and_protocol_fail_closed() {
         kani::assume(p_buf[i].is_ascii());
         i += 1;
     }
-    let proto_str = core::str::from_utf8(&p_buf[..p_len]).unwrap();
-    let proto_res = parse_protocol(proto_str);
-    if proto_str == "tcp" || proto_str == "TCP" {
+    let proto_slice = &p_buf[..p_len];
+    let proto_res = parse_protocol_bytes(proto_slice);
+    if bytes_eq(proto_slice, b"tcp") || bytes_eq(proto_slice, b"TCP") {
         assert!(matches!(proto_res, Ok(TCP)));
-    } else if proto_str == "udp" || proto_str == "UDP" {
+    } else if bytes_eq(proto_slice, b"udp") || bytes_eq(proto_slice, b"UDP") {
         assert!(matches!(proto_res, Ok(UDP)));
     } else {
         assert!(proto_res.is_err());
@@ -87,8 +102,8 @@ fn kani_scope_and_protocol_fail_closed() {
         kani::assume(s_buf[j].is_ascii());
         j += 1;
     }
-    let scope_str = core::str::from_utf8(&s_buf[..s_len]).unwrap();
-    let scope_res = validate_scope(scope_str);
+    let scope_slice = &s_buf[..s_len];
+    let scope_res = validate_scope_bytes(scope_slice);
     if s_len == 0 || s_buf[0] != b'/' || s_buf[s_len - 1] == b'/' {
         assert!(scope_res.is_err());
     }
@@ -97,10 +112,10 @@ fn kani_scope_and_protocol_fail_closed() {
     assert!(scope_res.is_err());
 
     // Explicit concrete boundary checks for traversal, root, management exclusion, and valid service.
-    assert!(validate_scope("").is_err());
-    assert!(validate_scope("/").is_err());
-    assert!(validate_scope("/../app.service").is_err());
-    assert!(validate_scope("/system.slice/sshd.service").is_err());
-    assert!(validate_scope("/system.slice/veil-warden.service").is_err());
-    assert!(validate_scope("/system.slice/app.service").is_ok());
+    assert!(validate_scope_bytes(b"").is_err());
+    assert!(validate_scope_bytes(b"/").is_err());
+    assert!(validate_scope_bytes(b"/../app.service").is_err());
+    assert!(validate_scope_bytes(b"/system.slice/sshd.service").is_err());
+    assert!(validate_scope_bytes(b"/system.slice/veil-warden.service").is_err());
+    assert!(validate_scope_bytes(b"/system.slice/app.service").is_ok());
 }
