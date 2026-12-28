@@ -317,7 +317,11 @@ fn parse_sockaddr(addr_ptr: *const u8, addrlen: i32) -> ParsedSockAddr {
         family: 0,
         state: PARSE_SOCKADDR_NON_IP,
     };
+    if addr_ptr.is_null() && addrlen == 0 {
+        return out;
+    }
     if addr_ptr.is_null() || addrlen < 2 {
+        out.state = PARSE_SOCKADDR_ERR;
         return out;
     }
     // SAFETY: `addr_ptr` is a kernel `struct sockaddr *` from an LSM socket hook.

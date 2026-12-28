@@ -92,8 +92,8 @@ pub fn parse_client_args(args: &[String]) -> Result<(bool, &[String]), Box<dyn s
                         .into(),
                 );
             }
-            for chunk in pairs.chunks_exact(2) {
-                key(&chunk[0], &chunk[1])?;
+            for [ip, port] in pairs.as_chunks::<2>().0 {
+                key(ip, port)?;
             }
         }
         _ => {

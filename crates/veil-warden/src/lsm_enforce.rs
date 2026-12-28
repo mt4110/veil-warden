@@ -43,7 +43,9 @@ Options:
   --duration-secs N               Run for N seconds then cleanly detach (omit to run until SIGINT/SIGTERM)
   --ready-file PATH               Write JSON readiness metadata once all 5 LSM hooks are attached
   --pin-dir PATH                  Pin all 5 LSM links under bpffs (/sys/fs/bpf/...) for zero-window handoff
-  --keep-pinned-on-exit           Keep pinned LSM links active in kernel on exit (requires --pin-dir)
+                                  (recommended: start new instance with same --pin-dir, wait for its --ready-file,
+                                   then SIGTERM old instance so Kill-Switch stays monitored with zero orphan risk)
+  --keep-pinned-on-exit           Keep pinned LSM links active in kernel on exit (emergency stop/start mode; requires --pin-dir)
   --unpin-only                    Remove pinned LSM links under --pin-dir and exit cleanly";
 
 #[derive(Debug, Clone)]
@@ -218,20 +220,41 @@ const LSM_PIN_PREFIXES: [&str; 5] = [
 
 enum OwnedLsmLink {
     Unpinned(FdLink),
-    Pinned(PinnedLink),
+    Pinned { path: PathBuf, link: PinnedLink },
 }
 
 impl OwnedLsmLink {
-    fn finish(self, keep_pinned: bool) {
+    /// Finalize this link on shutdown. Returns `true` when the pin had already been
+    /// retired by a newer overlapping `veil-warden` generation (clean overlap handoff).
+    fn finish(self, keep_pinned: bool) -> bool {
         match self {
-            Self::Unpinned(link) => drop(link),
-            Self::Pinned(pinned) => {
+            Self::Unpinned(link) => {
+                drop(link);
+                false
+            }
+            Self::Pinned { path, link } => {
                 if keep_pinned {
-                    // Leave bpffs link pinned for zero-window graceful restart;
+                    // Leave bpffs link pinned for emergency stop/start restart;
                     // dropping PinnedLink does not unlink the bpffs entry.
-                    drop(pinned);
-                } else if let Err(err) = pinned.unpin() {
-                    eprintln!("veil-warden: failed to unpin lsm link on exit: {err}");
+                    drop(link);
+                    false
+                } else if !path.exists() {
+                    // Already superseded and unlinked by a newer overlapping generation;
+                    // dropping PinnedLink closes our FD cleanly without touching the new pins.
+                    drop(link);
+                    true
+                } else if let Err(err) = link.unpin() {
+                    if !path.exists() {
+                        true
+                    } else {
+                        eprintln!(
+                            "veil-warden: failed to unpin lsm link {}: {err}",
+                            path.display()
+                        );
+                        false
+                    }
+                } else {
+                    false
                 }
             }
         }
@@ -296,7 +319,9 @@ fn pin_lsm_links_with_handoff(
         }
     }
 
-    let mut iter = pinned.into_iter().map(|(_, p)| OwnedLsmLink::Pinned(p));
+    let mut iter = pinned
+        .into_iter()
+        .map(|(path, link)| OwnedLsmLink::Pinned { path, link });
     Ok([
         iter.next().unwrap(),
         iter.next().unwrap(),
@@ -468,10 +493,14 @@ pub fn run_lsm_enforce(args: &[String]) -> Result<(), Error> {
     let denied_total: u64 = stats_map.get(&LSM_STAT_DENIED, 0)?.iter().copied().sum();
     let attempts_total: u64 = stats_map.get(&LSM_STAT_ATTEMPTS, 0)?.iter().copied().sum();
 
+    let mut handed_off = false;
     for link in owned_links {
-        link.finish(cfg.keep_pinned_on_exit);
+        if link.finish(cfg.keep_pinned_on_exit) {
+            handed_off = true;
+        }
     }
     if !cfg.keep_pinned_on_exit
+        && !handed_off
         && let Some(pin_dir) = &cfg.pin_dir
     {
         let _ = fs::remove_dir(pin_dir);
@@ -479,7 +508,7 @@ pub fn run_lsm_enforce(args: &[String]) -> Result<(), Error> {
     drop(bpf);
 
     println!(
-        "{{\"event\":\"lsm_enforce_shutdown\",\"cgroup_id\":{cg_id},\"attempts_total\":{attempts_total},\"denied_total\":{denied_total},\"killswitch_revoked\":{revoked_applied},\"kept_pinned\":{}}}",
+        "{{\"event\":\"lsm_enforce_shutdown\",\"cgroup_id\":{cg_id},\"attempts_total\":{attempts_total},\"denied_total\":{denied_total},\"killswitch_revoked\":{revoked_applied},\"kept_pinned\":{},\"handed_off\":{handed_off}}}",
         cfg.keep_pinned_on_exit
     );
     Ok(())
