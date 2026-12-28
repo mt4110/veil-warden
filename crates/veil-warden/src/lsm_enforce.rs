@@ -14,7 +14,7 @@ use crate::lsm::{
 };
 use aya::{
     Btf,
-    maps::{Array, HashMap, PerCpuArray},
+    maps::{Array, HashMap, MapInfo, MapType, PerCpuArray},
     programs::links::{FdLink, PinnedLink},
 };
 use std::fs;
@@ -218,6 +218,15 @@ const LSM_PIN_PREFIXES: [&str; 5] = [
     "lsm_ptrace",
 ];
 
+/// Stateful eBPF maps shared across overlapping `veil-warden` generations via bpffs pins
+/// when `--pin-dir` is enabled. Sharing `LSM_APPROVED_SOCKETS` eliminates `EPERM` races on
+/// already-connected sockets during overlap handoff, and sharing `LSM_REVOKED_CGROUPS` keeps
+/// Kill-Switch revocations active without any window across restarts.
+const LSM_SHARED_MAP_PINS: [(&str, &str); 2] = [
+    ("LSM_APPROVED_SOCKETS", "lsm_approved_sockets"),
+    ("LSM_REVOKED_CGROUPS", "lsm_revoked_cgroups"),
+];
+
 enum OwnedLsmLink {
     Unpinned(FdLink),
     Pinned { path: PathBuf, link: PinnedLink },
@@ -265,6 +274,67 @@ fn is_lsm_pin_name(name: &str) -> bool {
     LSM_PIN_PREFIXES
         .iter()
         .any(|p| name == *p || name.starts_with(&format!("{p}_")))
+}
+
+fn is_lsm_shared_map_pin_name(name: &str) -> bool {
+    LSM_SHARED_MAP_PINS
+        .iter()
+        .any(|(_, pin_name)| name == *pin_name)
+}
+
+fn validate_existing_shared_map_pin(path: &Path, expected_map_name: &str) -> Result<(), Error> {
+    let info = MapInfo::from_pin(path).map_err(|e| {
+        format!(
+            "failed to inspect existing pinned map {} ({expected_map_name}): {e}",
+            path.display()
+        )
+    })?;
+    let map_type = info.map_type().map_err(|e| {
+        format!(
+            "unsupported map type for existing pinned map {} ({expected_map_name}): {e}",
+            path.display()
+        )
+    })?;
+    if !matches!(map_type, MapType::Hash | MapType::LruHash)
+        || info.key_size() != 8
+        || info.value_size() != 4
+    {
+        return Err(format!(
+            "incompatible existing pinned map at {} ({expected_map_name}): type={map_type:?}, key_size={}, value_size={}",
+            path.display(),
+            info.key_size(),
+            info.value_size()
+        )
+        .into());
+    }
+    Ok(())
+}
+
+fn has_remaining_lsm_link_pins(pin_dir: &Path) -> bool {
+    fs::read_dir(pin_dir).ok().is_some_and(|entries| {
+        entries
+            .flatten()
+            .filter_map(|e| e.file_name().into_string().ok())
+            .any(|name| is_lsm_pin_name(&name))
+    })
+}
+
+fn remove_shared_map_pins(pin_dir: &Path) -> usize {
+    let mut removed = 0usize;
+    for (_, pin_name) in LSM_SHARED_MAP_PINS {
+        let p = pin_dir.join(pin_name);
+        if p.exists() {
+            if let Err(err) = fs::remove_file(&p) {
+                eprintln!(
+                    "veil-warden: failed to remove shared lsm map pin {}: {err}",
+                    p.display()
+                );
+            } else {
+                removed += 1;
+            }
+        }
+    }
+    removed
 }
 
 fn pin_lsm_links_with_handoff(
@@ -342,7 +412,7 @@ fn unpin_lsm_dir(pin_dir: &Path) -> Result<usize, Error> {
         let Some(s) = fname.to_str() else {
             continue;
         };
-        if is_lsm_pin_name(s) {
+        if is_lsm_pin_name(s) || is_lsm_shared_map_pin_name(s) {
             fs::remove_file(entry.path())?;
             removed += 1;
         }
@@ -369,8 +439,45 @@ pub fn run_lsm_enforce(args: &[String]) -> Result<(), Error> {
     let cg_id = cgroup_id_of_dir(&cfg.cgroup_dir)?;
 
     let btf = Btf::from_sys_fs()?;
-    let mut bpf = crate::loader::load_ebpf(&cfg.object)?;
-    populate_layout(&mut bpf, offsets)?;
+    let mut created_map_pins: Vec<PathBuf> = Vec::new();
+    let mut bpf = if let Some(pin_dir) = &cfg.pin_dir {
+        let _dir_fd = crate::scope::open_or_create_pin_dir(pin_dir)?;
+        let pin_paths: Vec<(&str, PathBuf)> = LSM_SHARED_MAP_PINS
+            .iter()
+            .map(|&(map_name, pin_name)| (map_name, pin_dir.join(pin_name)))
+            .collect();
+        for (map_name, pin_path) in &pin_paths {
+            if pin_path.exists() {
+                validate_existing_shared_map_pin(pin_path, map_name)?;
+            } else {
+                created_map_pins.push(pin_path.clone());
+            }
+        }
+        let pin_refs: Vec<(&str, &Path)> = pin_paths
+            .iter()
+            .map(|(name, p)| (*name, p.as_path()))
+            .collect();
+        match crate::loader::load_ebpf_with_pinned_maps(&cfg.object, &pin_refs) {
+            Ok(loaded) => loaded,
+            Err(err) => {
+                for p in &created_map_pins {
+                    let _ = fs::remove_file(p);
+                }
+                return Err(err);
+            }
+        }
+    } else {
+        crate::loader::load_ebpf(&cfg.object)?
+    };
+    let rollback_created_maps = |pins: &[PathBuf]| {
+        for p in pins {
+            let _ = fs::remove_file(p);
+        }
+    };
+    if let Err(err) = populate_layout(&mut bpf, offsets) {
+        rollback_created_maps(&created_map_pins);
+        return Err(err);
+    }
 
     {
         let mut mode: Array<_, u32> = Array::try_from(bpf.map_mut("LSM_MODE").ok_or("LSM_MODE")?)?;
@@ -412,40 +519,49 @@ pub fn run_lsm_enforce(args: &[String]) -> Result<(), Error> {
         }
     }
 
-    let link_bprm = attach_lsm_hook(&mut bpf, &btf, "lsm_bprm_check", "bprm_check_security")?;
-    let link_file = attach_lsm_hook(&mut bpf, &btf, "lsm_file_open", "file_open")?;
-    let link_conn = attach_lsm_hook(&mut bpf, &btf, "lsm_socket_connect", "socket_connect")?;
-    let link_send = attach_lsm_hook(&mut bpf, &btf, "lsm_socket_sendmsg", "socket_sendmsg")?;
-    let link_ptrace = attach_lsm_hook(
-        &mut bpf,
-        &btf,
-        "lsm_ptrace_access_check",
-        "ptrace_access_check",
-    )?;
+    let attach_res: Result<[OwnedLsmLink; 5], Error> = (|| {
+        let link_bprm = attach_lsm_hook(&mut bpf, &btf, "lsm_bprm_check", "bprm_check_security")?;
+        let link_file = attach_lsm_hook(&mut bpf, &btf, "lsm_file_open", "file_open")?;
+        let link_conn = attach_lsm_hook(&mut bpf, &btf, "lsm_socket_connect", "socket_connect")?;
+        let link_send = attach_lsm_hook(&mut bpf, &btf, "lsm_socket_sendmsg", "socket_sendmsg")?;
+        let link_ptrace = attach_lsm_hook(
+            &mut bpf,
+            &btf,
+            "lsm_ptrace_access_check",
+            "ptrace_access_check",
+        )?;
 
-    let owned_links: [OwnedLsmLink; 5] = if let Some(pin_dir) = &cfg.pin_dir {
-        pin_lsm_links_with_handoff(
-            pin_dir,
-            [
-                ("lsm_bprm", link_bprm),
-                ("lsm_file", link_file),
-                ("lsm_connect", link_conn),
-                ("lsm_sendmsg", link_send),
-                ("lsm_ptrace", link_ptrace),
-            ],
-        )?
-    } else {
-        [
-            OwnedLsmLink::Unpinned(link_bprm),
-            OwnedLsmLink::Unpinned(link_file),
-            OwnedLsmLink::Unpinned(link_conn),
-            OwnedLsmLink::Unpinned(link_send),
-            OwnedLsmLink::Unpinned(link_ptrace),
-        ]
+        if let Some(pin_dir) = &cfg.pin_dir {
+            pin_lsm_links_with_handoff(
+                pin_dir,
+                [
+                    ("lsm_bprm", link_bprm),
+                    ("lsm_file", link_file),
+                    ("lsm_connect", link_conn),
+                    ("lsm_sendmsg", link_send),
+                    ("lsm_ptrace", link_ptrace),
+                ],
+            )
+        } else {
+            Ok([
+                OwnedLsmLink::Unpinned(link_bprm),
+                OwnedLsmLink::Unpinned(link_file),
+                OwnedLsmLink::Unpinned(link_conn),
+                OwnedLsmLink::Unpinned(link_send),
+                OwnedLsmLink::Unpinned(link_ptrace),
+            ])
+        }
+    })();
+    let owned_links = match attach_res {
+        Ok(links) => links,
+        Err(err) => {
+            rollback_created_maps(&created_map_pins);
+            return Err(err);
+        }
     };
 
     let ready_json = format!(
-        "{{\"mode\":\"enforce\",\"fail_closed\":true,\"active_lsm\":\"{active_lsm}\",\"cgroup_id\":{cg_id},\"hooks\":5,\"net_mode\":\"{}\",\"allow_exec_count\":{},\"deny_file_count\":{},\"net_rule_count\":{},\"pinned\":{},\"keep_pinned_on_exit\":{}}}\n",
+        "{{\"mode\":\"enforce\",\"fail_closed\":true,\"active_lsm\":\"{active_lsm}\",\"cgroup_id\":{cg_id},\"hooks\":5,\"net_mode\":\"{}\",\"allow_exec_count\":{},\"deny_file_count\":{},\"net_rule_count\":{},\"pinned\":{},\"shared_maps_pinned\":{},\"keep_pinned_on_exit\":{}}}\n",
         if cfg.net_mode == LSM_NET_MODE_ALLOWLIST {
             "allowlist"
         } else {
@@ -454,6 +570,7 @@ pub fn run_lsm_enforce(args: &[String]) -> Result<(), Error> {
         cfg.allow_exec_paths.len(),
         cfg.deny_file_paths.len(),
         cfg.net_rules.len(),
+        cfg.pin_dir.is_some(),
         cfg.pin_dir.is_some(),
         cfg.keep_pinned_on_exit,
     );
@@ -502,7 +619,9 @@ pub fn run_lsm_enforce(args: &[String]) -> Result<(), Error> {
     if !cfg.keep_pinned_on_exit
         && !handed_off
         && let Some(pin_dir) = &cfg.pin_dir
+        && !has_remaining_lsm_link_pins(pin_dir)
     {
+        let _ = remove_shared_map_pins(pin_dir);
         let _ = fs::remove_dir(pin_dir);
     }
     drop(bpf);
@@ -520,7 +639,9 @@ fn write_atomic_ready(path: &Path, content: &str) -> Result<(), Error> {
     {
         fs::create_dir_all(parent)?;
     }
-    fs::write(path, content)?;
+    let tmp = path.with_extension(format!("pid{}.ready.tmp", std::process::id()));
+    fs::write(&tmp, content)?;
+    fs::rename(&tmp, path)?;
     Ok(())
 }
 
@@ -603,5 +724,22 @@ mod tests {
             .collect();
         let cfg_u = parse_enforce_args(&unpin).unwrap().unwrap();
         assert!(cfg_u.unpin_only);
+    }
+
+    #[test]
+    fn shared_map_pin_names_are_disjoint_from_link_pin_names() {
+        for (_, map_pin) in LSM_SHARED_MAP_PINS {
+            assert!(is_lsm_shared_map_pin_name(map_pin));
+            assert!(
+                !is_lsm_pin_name(map_pin),
+                "shared map pin `{map_pin}` must not be treated as a retireable link pin"
+            );
+        }
+        for prefix in LSM_PIN_PREFIXES {
+            assert!(is_lsm_pin_name(prefix));
+            assert!(is_lsm_pin_name(&format!("{prefix}_12345")));
+            assert!(!is_lsm_shared_map_pin_name(prefix));
+            assert!(!is_lsm_shared_map_pin_name(&format!("{prefix}_12345")));
+        }
     }
 }

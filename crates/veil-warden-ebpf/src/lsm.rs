@@ -13,11 +13,12 @@ use aya_ebpf::{
         bpf_probe_read_kernel,
     },
     macros::{lsm, map},
-    maps::{Array, HashMap, PerCpuArray, RingBuf},
+    maps::{Array, HashMap, LruHashMap, PerCpuArray, RingBuf},
     programs::LsmContext,
 };
 use veil_warden_common::*;
 
+const AF_UNIX: u16 = 1;
 const AF_INET: u16 = 2;
 const AF_INET6: u16 = 10;
 const SOCK_STREAM: u16 = 1;
@@ -44,8 +45,9 @@ static LSM_SCOPED_CGROUPS: HashMap<u64, u32> = HashMap::with_max_entries(LSM_CGR
 static LSM_REVOKED_CGROUPS: HashMap<u64, u32> = HashMap::with_max_entries(LSM_CGROUP_CAPACITY, 0);
 /// Tracks IP `struct socket *` pointers explicitly approved by `lsm_socket_connect`, preventing
 /// inherited or pre-connected sockets from bypassing allowlist enforcement in `lsm_socket_sendmsg`.
+/// Uses an LRU hash map so long-running or bpffs-shared instances never saturate on closed sockets.
 #[map]
-static LSM_APPROVED_SOCKETS: HashMap<u64, u32> = HashMap::with_max_entries(4096, 0);
+static LSM_APPROVED_SOCKETS: LruHashMap<u64, u32> = LruHashMap::with_max_entries(16384, 0);
 
 // Double-buffered policy banks (zero unprotected swap window).
 #[map]
@@ -158,13 +160,60 @@ fn scope_and_revoked(cgroup_id: u64) -> (bool, bool) {
 }
 
 #[inline(always)]
+fn emit_and_return(
+    cgroup_id: u64,
+    dev: u32,
+    ino: u64,
+    hook: u8,
+    decision: i32,
+    policy_id: u32,
+    port: u16,
+    family: u8,
+    protocol: u8,
+) -> i32 {
+    // Keep allow (0) and deny (-1) in distinct control-flow paths through `emit_event`
+    // so LLVM emits literal 64-bit `0` / `-1` constants in `R0` instead of branchless
+    // 32-bit `w7 = -w7` zero-extension (required by Linux 6.x LTS BPF verifiers).
+    if decision == LSM_ALLOW {
+        emit_event(
+            cgroup_id, dev, ino, hook, LSM_ALLOW, policy_id, port, family, protocol,
+        );
+        LSM_ALLOW
+    } else {
+        emit_event(
+            cgroup_id,
+            dev,
+            ino,
+            hook,
+            LSM_DENY_EPERM,
+            policy_id,
+            port,
+            family,
+            protocol,
+        );
+        LSM_DENY_EPERM
+    }
+}
+
+#[inline(always)]
 fn fail_closed_error(cgroup_id: u64, hook: u8, reason: u32, protocol: u8) -> i32 {
     let mode = LSM_MODE.get(0).copied().unwrap_or(LSM_MODE_ENFORCE);
     let decision = lsm_fail_closed_on_error(mode);
     if decision != LSM_ALLOW {
-        emit_event(cgroup_id, 0, 0, hook, decision, reason, 0, 0, protocol);
+        emit_event(
+            cgroup_id,
+            0,
+            0,
+            hook,
+            LSM_DENY_EPERM,
+            reason,
+            0,
+            0,
+            protocol,
+        );
+        return LSM_DENY_EPERM;
     }
-    decision
+    LSM_ALLOW
 }
 
 #[lsm(hook = "bprm_check_security")]
@@ -215,7 +264,7 @@ pub fn lsm_bprm_check(ctx: LsmContext) -> i32 {
         unsafe { LSM_EXEC_ALLOW_1.get(&key).copied().unwrap_or(0) }
     };
     let decision = lsm_verdict(0, true, false, mode, HOOK_LSM_BPRM, matched);
-    emit_event(
+    emit_and_return(
         cgroup_id,
         inode_key_dev(&key),
         inode_key_ino(&key),
@@ -225,8 +274,7 @@ pub fn lsm_bprm_check(ctx: LsmContext) -> i32 {
         0,
         0,
         0,
-    );
-    decision
+    )
 }
 
 #[lsm(hook = "file_open")]
@@ -277,7 +325,7 @@ pub fn lsm_file_open(ctx: LsmContext) -> i32 {
     }
     bump_stat(LSM_STAT_ATTEMPTS);
     let decision = lsm_verdict(0, true, false, mode, HOOK_LSM_FILE_OPEN, matched);
-    emit_event(
+    emit_and_return(
         cgroup_id,
         inode_key_dev(&key),
         inode_key_ino(&key),
@@ -287,8 +335,7 @@ pub fn lsm_file_open(ctx: LsmContext) -> i32 {
         0,
         0,
         0,
-    );
-    decision
+    )
 }
 
 /// Zero-padding 20-byte representation of a parsed kernel `struct sockaddr`.
@@ -301,13 +348,15 @@ struct ParsedSockAddr {
     address: [u8; 16],
     port: u16,
     family: u8,
-    /// `0` = non-IP family (allow), `1` = parsed IPv4/IPv6, `2` = read/bounds error (fail-closed)
+    /// `0` = non-IP family (allow), `1` = parsed IPv4/IPv6, `2` = read/bounds error (fail-closed),
+    /// `3` = abstract `AF_UNIX` socket (`sun_path[0] == 0`, outside filesystem/Landlock scope)
     state: u8,
 }
 
 const PARSE_SOCKADDR_NON_IP: u8 = 0;
 const PARSE_SOCKADDR_OK: u8 = 1;
 const PARSE_SOCKADDR_ERR: u8 = 2;
+const PARSE_SOCKADDR_ABSTRACT_UNIX: u8 = 3;
 
 #[inline(always)]
 fn parse_sockaddr(addr_ptr: *const u8, addrlen: i32) -> ParsedSockAddr {
@@ -368,8 +417,23 @@ fn parse_sockaddr(addr_ptr: *const u8, addrlen: i32) -> ParsedSockAddr {
         out.family = 6u8;
         out.state = PARSE_SOCKADDR_OK;
         out
+    } else if sa_family == AF_UNIX {
+        // Filesystem-backed AF_UNIX (`sun_path[0] != 0`) is governed by filesystem/Landlock rules.
+        // Abstract AF_UNIX (`addrlen > 2 && sun_path[0] == 0`) lives in the network namespace and
+        // bypasses filesystem ACLs, so classify it explicitly for allowlist enforcement.
+        if addrlen > 2 {
+            let Ok(first_byte) = (unsafe { bpf_probe_read_kernel(addr_ptr.add(2)) }) else {
+                out.state = PARSE_SOCKADDR_ERR;
+                return out;
+            };
+            if first_byte == 0 {
+                out.family = 1u8;
+                out.state = PARSE_SOCKADDR_ABSTRACT_UNIX;
+            }
+        }
+        out
     } else {
-        // Non-IP socket family (e.g. AF_UNIX) — handled by filesystem/Landlock rules.
+        // Other non-IP socket family (e.g. AF_NETLINK) — outside IP/abstract-UNIX network policy.
         out
     }
 }
@@ -437,6 +501,28 @@ pub fn lsm_socket_connect(ctx: LsmContext) -> i32 {
     if parsed.state == PARSE_SOCKADDR_NON_IP {
         return LSM_ALLOW;
     }
+    if parsed.state == PARSE_SOCKADDR_ABSTRACT_UNIX {
+        let mode = LSM_MODE.get(0).copied().unwrap_or(LSM_MODE_ENFORCE);
+        let net_mode = LSM_NET_MODE
+            .get(0)
+            .copied()
+            .unwrap_or(LSM_NET_MODE_DENYLIST);
+        if mode == LSM_MODE_ENFORCE && net_mode == LSM_NET_MODE_ALLOWLIST {
+            emit_event(
+                cgroup_id,
+                0,
+                0,
+                HOOK_LSM_SOCKET_CONNECT,
+                LSM_DENY_EPERM,
+                LSM_ABSTRACT_UNIX_POLICY_ID,
+                0,
+                1,
+                0,
+            );
+            return LSM_DENY_EPERM;
+        }
+        return LSM_ALLOW;
+    }
     if parsed.state == PARSE_SOCKADDR_ERR {
         let _ = LSM_APPROVED_SOCKETS.remove(&sock_key);
         return fail_closed_error(
@@ -474,7 +560,7 @@ pub fn lsm_socket_connect(ctx: LsmContext) -> i32 {
     } else {
         let _ = LSM_APPROVED_SOCKETS.remove(&sock_key);
     }
-    emit_event(
+    emit_and_return(
         cgroup_id,
         0,
         0,
@@ -484,8 +570,7 @@ pub fn lsm_socket_connect(ctx: LsmContext) -> i32 {
         port,
         family,
         protocol,
-    );
-    decision
+    )
 }
 
 /// Enforces destination policy on both unconnected datagrams (UDP/DNS:53/QUIC:443) and
@@ -589,6 +674,24 @@ pub fn lsm_socket_sendmsg(ctx: LsmContext) -> i32 {
     if parsed.state == PARSE_SOCKADDR_NON_IP {
         return LSM_ALLOW;
     }
+    if parsed.state == PARSE_SOCKADDR_ABSTRACT_UNIX {
+        if mode == LSM_MODE_ENFORCE && net_mode == LSM_NET_MODE_ALLOWLIST {
+            bump_stat(LSM_STAT_ATTEMPTS);
+            emit_event(
+                cgroup_id,
+                0,
+                0,
+                HOOK_LSM_SOCKET_SENDMSG,
+                LSM_DENY_EPERM,
+                LSM_ABSTRACT_UNIX_POLICY_ID,
+                0,
+                1,
+                0,
+            );
+            return LSM_DENY_EPERM;
+        }
+        return LSM_ALLOW;
+    }
     if parsed.state == PARSE_SOCKADDR_ERR {
         return fail_closed_error(
             cgroup_id,
@@ -615,7 +718,7 @@ pub fn lsm_socket_sendmsg(ctx: LsmContext) -> i32 {
         unsafe { LSM_NET_DENY_1.get(&key).copied().unwrap_or(0) }
     };
     let decision = lsm_net_verdict(0, true, false, mode, net_mode, matched);
-    emit_event(
+    emit_and_return(
         cgroup_id,
         0,
         0,
@@ -625,8 +728,7 @@ pub fn lsm_socket_sendmsg(ctx: LsmContext) -> i32 {
         port,
         family,
         protocol,
-    );
-    decision
+    )
 }
 
 /// Blocks `ptrace` attach and `/proc/<pid>/mem` cross-process inspection from scoped cgroups.
@@ -651,7 +753,7 @@ pub fn lsm_ptrace_access_check(ctx: LsmContext) -> i32 {
         HOOK_LSM_PTRACE_ACCESS_CHECK,
         LSM_PTRACE_POLICY_ID,
     );
-    emit_event(
+    emit_and_return(
         cgroup_id,
         0,
         0,
@@ -661,6 +763,5 @@ pub fn lsm_ptrace_access_check(ctx: LsmContext) -> i32 {
         0,
         0,
         0,
-    );
-    decision
+    )
 }
