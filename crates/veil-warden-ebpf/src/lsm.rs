@@ -291,40 +291,82 @@ pub fn lsm_file_open(ctx: LsmContext) -> i32 {
     decision
 }
 
+/// Zero-padding 20-byte representation of a parsed kernel `struct sockaddr`.
+///
+/// Using a densely packed `#[repr(C)]` struct instead of `Result<Option<([u8; 16], u8, u16)>, ()>`
+/// prevents LLVM BPF codegen from emitting `IMPLICIT_DEF` uninitialized register spills
+/// (`R1 !read_ok`) across `bpf_probe_read_kernel` calls under the Linux 7.0+ BPF verifier.
+#[repr(C)]
+struct ParsedSockAddr {
+    address: [u8; 16],
+    port: u16,
+    family: u8,
+    /// `0` = non-IP family (allow), `1` = parsed IPv4/IPv6, `2` = read/bounds error (fail-closed)
+    state: u8,
+}
+
+const PARSE_SOCKADDR_NON_IP: u8 = 0;
+const PARSE_SOCKADDR_OK: u8 = 1;
+const PARSE_SOCKADDR_ERR: u8 = 2;
+
 #[inline(always)]
-fn parse_sockaddr(addr_ptr: *const u8, addrlen: i32) -> Result<Option<([u8; 16], u8, u16)>, ()> {
+fn parse_sockaddr(addr_ptr: *const u8, addrlen: i32) -> ParsedSockAddr {
+    let mut out = ParsedSockAddr {
+        address: [0u8; 16],
+        port: 0,
+        family: 0,
+        state: PARSE_SOCKADDR_NON_IP,
+    };
     if addr_ptr.is_null() || addrlen < 2 {
-        return Ok(None);
+        return out;
     }
     // SAFETY: `addr_ptr` is a kernel `struct sockaddr *` from an LSM socket hook.
-    let sa_family = unsafe { bpf_probe_read_kernel(addr_ptr as *const u16) }.map_err(|_| ())?;
-    let mut address = [0u8; 16];
+    let Ok(sa_family) = (unsafe { bpf_probe_read_kernel(addr_ptr as *const u16) }) else {
+        out.state = PARSE_SOCKADDR_ERR;
+        return out;
+    };
     if sa_family == AF_INET {
         if addrlen < 16 {
-            return Err(());
+            out.state = PARSE_SOCKADDR_ERR;
+            return out;
         }
-        let raw_port =
-            unsafe { bpf_probe_read_kernel(addr_ptr.add(2) as *const u16) }.map_err(|_| ())?;
-        let ip4 =
-            unsafe { bpf_probe_read_kernel(addr_ptr.add(4) as *const [u8; 4]) }.map_err(|_| ())?;
-        address[0] = ip4[0];
-        address[1] = ip4[1];
-        address[2] = ip4[2];
-        address[3] = ip4[3];
-        Ok(Some((address, 4u8, u16::from_be(raw_port))))
+        let Ok(raw_port) = (unsafe { bpf_probe_read_kernel(addr_ptr.add(2) as *const u16) }) else {
+            out.state = PARSE_SOCKADDR_ERR;
+            return out;
+        };
+        let Ok(ip4) = (unsafe { bpf_probe_read_kernel(addr_ptr.add(4) as *const [u8; 4]) }) else {
+            out.state = PARSE_SOCKADDR_ERR;
+            return out;
+        };
+        out.address[0] = ip4[0];
+        out.address[1] = ip4[1];
+        out.address[2] = ip4[2];
+        out.address[3] = ip4[3];
+        out.port = u16::from_be(raw_port);
+        out.family = 4u8;
+        out.state = PARSE_SOCKADDR_OK;
+        out
     } else if sa_family == AF_INET6 {
         if addrlen < 28 {
-            return Err(());
+            out.state = PARSE_SOCKADDR_ERR;
+            return out;
         }
-        let raw_port =
-            unsafe { bpf_probe_read_kernel(addr_ptr.add(2) as *const u16) }.map_err(|_| ())?;
-        let ip6 =
-            unsafe { bpf_probe_read_kernel(addr_ptr.add(8) as *const [u8; 16]) }.map_err(|_| ())?;
-        address = ip6;
-        Ok(Some((address, 6u8, u16::from_be(raw_port))))
+        let Ok(raw_port) = (unsafe { bpf_probe_read_kernel(addr_ptr.add(2) as *const u16) }) else {
+            out.state = PARSE_SOCKADDR_ERR;
+            return out;
+        };
+        let Ok(ip6) = (unsafe { bpf_probe_read_kernel(addr_ptr.add(8) as *const [u8; 16]) }) else {
+            out.state = PARSE_SOCKADDR_ERR;
+            return out;
+        };
+        out.address = ip6;
+        out.port = u16::from_be(raw_port);
+        out.family = 6u8;
+        out.state = PARSE_SOCKADDR_OK;
+        out
     } else {
         // Non-IP socket family (e.g. AF_UNIX) — handled by filesystem/Landlock rules.
-        Ok(None)
+        out
     }
 }
 
@@ -387,19 +429,19 @@ pub fn lsm_socket_connect(ctx: LsmContext) -> i32 {
     }
     let addr_ptr: *const u8 = ctx.arg(1);
     let addrlen: i32 = ctx.arg(2);
-    let parsed = match parse_sockaddr(addr_ptr, addrlen) {
-        Ok(Some(v)) => v,
-        Ok(None) => return LSM_ALLOW,
-        Err(()) => {
-            let _ = LSM_APPROVED_SOCKETS.remove(&sock_key);
-            return fail_closed_error(
-                cgroup_id,
-                HOOK_LSM_SOCKET_CONNECT,
-                LSM_FAIL_CLOSED_REASON_READ_ERR,
-                TCP,
-            );
-        }
-    };
+    let parsed = parse_sockaddr(addr_ptr, addrlen);
+    if parsed.state == PARSE_SOCKADDR_NON_IP {
+        return LSM_ALLOW;
+    }
+    if parsed.state == PARSE_SOCKADDR_ERR {
+        let _ = LSM_APPROVED_SOCKETS.remove(&sock_key);
+        return fail_closed_error(
+            cgroup_id,
+            HOOK_LSM_SOCKET_CONNECT,
+            LSM_FAIL_CLOSED_REASON_READ_ERR,
+            TCP,
+        );
+    }
     let Some(protocol) = read_socket_protocol(sock_ptr) else {
         let _ = LSM_APPROVED_SOCKETS.remove(&sock_key);
         return fail_closed_error(
@@ -409,7 +451,7 @@ pub fn lsm_socket_connect(ctx: LsmContext) -> i32 {
             0,
         );
     };
-    let (address, family, port) = parsed;
+    let (address, family, port) = (parsed.address, parsed.family, parsed.port);
     let key = rule_key(address, family, port, protocol);
     let mode = LSM_MODE.get(0).copied().unwrap_or(LSM_MODE_ENFORCE);
     let net_mode = LSM_NET_MODE
@@ -539,18 +581,18 @@ pub fn lsm_socket_sendmsg(ctx: LsmContext) -> i32 {
         }
         return LSM_ALLOW;
     }
-    let parsed = match parse_sockaddr(msg_name, msg_namelen) {
-        Ok(Some(v)) => v,
-        Ok(None) => return LSM_ALLOW,
-        Err(()) => {
-            return fail_closed_error(
-                cgroup_id,
-                HOOK_LSM_SOCKET_SENDMSG,
-                LSM_FAIL_CLOSED_REASON_READ_ERR,
-                UDP,
-            );
-        }
-    };
+    let parsed = parse_sockaddr(msg_name, msg_namelen);
+    if parsed.state == PARSE_SOCKADDR_NON_IP {
+        return LSM_ALLOW;
+    }
+    if parsed.state == PARSE_SOCKADDR_ERR {
+        return fail_closed_error(
+            cgroup_id,
+            HOOK_LSM_SOCKET_SENDMSG,
+            LSM_FAIL_CLOSED_REASON_READ_ERR,
+            UDP,
+        );
+    }
     let Some(protocol) = read_socket_protocol(sock_ptr) else {
         return fail_closed_error(
             cgroup_id,
@@ -559,7 +601,7 @@ pub fn lsm_socket_sendmsg(ctx: LsmContext) -> i32 {
             0,
         );
     };
-    let (address, family, port) = parsed;
+    let (address, family, port) = (parsed.address, parsed.family, parsed.port);
     bump_stat(LSM_STAT_ATTEMPTS);
     let key = rule_key(address, family, port, protocol);
     let bank = LSM_ACTIVE_BANK.get(0).copied().unwrap_or(0);
