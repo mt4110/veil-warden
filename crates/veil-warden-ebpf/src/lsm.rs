@@ -473,13 +473,16 @@ pub fn lsm_socket_connect(ctx: LsmContext) -> i32 {
         return retval;
     }
     let cgroup_id = unsafe { bpf_get_current_cgroup_id() };
+    let sock_ptr: *const u8 = ctx.arg(0);
+    let sock_key = sock_ptr as u64;
     let (in_scope, revoked) = scope_and_revoked(cgroup_id);
     if !in_scope {
+        // Evict any stale approval for a recycled `struct socket *` slab address so an
+        // out-of-scope connected socket inherited into a scoped cgroup cannot bypass sendmsg.
+        let _ = LSM_APPROVED_SOCKETS.remove(&sock_key);
         return LSM_ALLOW;
     }
     bump_stat(LSM_STAT_ATTEMPTS);
-    let sock_ptr: *const u8 = ctx.arg(0);
-    let sock_key = sock_ptr as u64;
     if revoked {
         let _ = LSM_APPROVED_SOCKETS.remove(&sock_key);
         emit_event(
@@ -499,6 +502,8 @@ pub fn lsm_socket_connect(ctx: LsmContext) -> i32 {
     let addrlen: i32 = ctx.arg(2);
     let parsed = parse_sockaddr(addr_ptr, addrlen);
     if parsed.state == PARSE_SOCKADDR_NON_IP {
+        // Evict stale IP approval on non-IP / AF_UNSPEC (UDP disconnect) connect calls.
+        let _ = LSM_APPROVED_SOCKETS.remove(&sock_key);
         return LSM_ALLOW;
     }
     if parsed.state == PARSE_SOCKADDR_ABSTRACT_UNIX {
@@ -630,42 +635,51 @@ pub fn lsm_socket_sendmsg(ctx: LsmContext) -> i32 {
             UDP,
         );
     };
-    let mode = LSM_MODE.get(0).copied().unwrap_or(LSM_MODE_ENFORCE);
-    let net_mode = LSM_NET_MODE
-        .get(0)
-        .copied()
-        .unwrap_or(LSM_NET_MODE_DENYLIST);
     if msg_name.is_null() || msg_namelen <= 0 {
         // Connected/destination-less send: in allowlist mode, IP sockets MUST have been
         // explicitly approved by `lsm_socket_connect` (blocks pre-connected/inherited sockets).
-        if mode == LSM_MODE_ENFORCE && net_mode == LSM_NET_MODE_ALLOWLIST {
-            let Some(sa_family) = read_socket_family(sock_ptr) else {
-                return fail_closed_error(
+        if let Some(m) = LSM_MODE.get(0) {
+            if *m != LSM_MODE_ENFORCE {
+                return LSM_ALLOW;
+            }
+        }
+        let Some(nm) = LSM_NET_MODE.get(0) else {
+            return fail_closed_error(
+                cgroup_id,
+                HOOK_LSM_SOCKET_SENDMSG,
+                LSM_FAIL_CLOSED_REASON_READ_ERR,
+                0,
+            );
+        };
+        if *nm != LSM_NET_MODE_ALLOWLIST {
+            return LSM_ALLOW;
+        }
+        let Some(sa_family) = read_socket_family(sock_ptr) else {
+            return fail_closed_error(
+                cgroup_id,
+                HOOK_LSM_SOCKET_SENDMSG,
+                LSM_FAIL_CLOSED_REASON_READ_ERR,
+                0,
+            );
+        };
+        if sa_family == AF_INET || sa_family == AF_INET6 {
+            let approved = unsafe { LSM_APPROVED_SOCKETS.get(&sock_key).copied().unwrap_or(0) };
+            if approved == 0 {
+                bump_stat(LSM_STAT_ATTEMPTS);
+                let proto = read_socket_protocol(sock_ptr).unwrap_or(0);
+                let fam = if sa_family == AF_INET { 4 } else { 6 };
+                emit_event(
                     cgroup_id,
-                    HOOK_LSM_SOCKET_SENDMSG,
-                    LSM_FAIL_CLOSED_REASON_READ_ERR,
                     0,
+                    0,
+                    HOOK_LSM_SOCKET_SENDMSG,
+                    LSM_DENY_EPERM,
+                    0,
+                    0,
+                    fam,
+                    proto,
                 );
-            };
-            if sa_family == AF_INET || sa_family == AF_INET6 {
-                let approved = unsafe { LSM_APPROVED_SOCKETS.get(&sock_key).copied().unwrap_or(0) };
-                if approved == 0 {
-                    bump_stat(LSM_STAT_ATTEMPTS);
-                    let proto = read_socket_protocol(sock_ptr).unwrap_or(0);
-                    let fam = if sa_family == AF_INET { 4 } else { 6 };
-                    emit_event(
-                        cgroup_id,
-                        0,
-                        0,
-                        HOOK_LSM_SOCKET_SENDMSG,
-                        LSM_DENY_EPERM,
-                        0,
-                        0,
-                        fam,
-                        proto,
-                    );
-                    return LSM_DENY_EPERM;
-                }
+                return LSM_DENY_EPERM;
             }
         }
         return LSM_ALLOW;
@@ -675,22 +689,35 @@ pub fn lsm_socket_sendmsg(ctx: LsmContext) -> i32 {
         return LSM_ALLOW;
     }
     if parsed.state == PARSE_SOCKADDR_ABSTRACT_UNIX {
-        if mode == LSM_MODE_ENFORCE && net_mode == LSM_NET_MODE_ALLOWLIST {
-            bump_stat(LSM_STAT_ATTEMPTS);
-            emit_event(
+        if let Some(m) = LSM_MODE.get(0) {
+            if *m != LSM_MODE_ENFORCE {
+                return LSM_ALLOW;
+            }
+        }
+        let Some(nm) = LSM_NET_MODE.get(0) else {
+            return fail_closed_error(
                 cgroup_id,
-                0,
-                0,
                 HOOK_LSM_SOCKET_SENDMSG,
-                LSM_DENY_EPERM,
-                LSM_ABSTRACT_UNIX_POLICY_ID,
-                0,
-                1,
+                LSM_FAIL_CLOSED_REASON_READ_ERR,
                 0,
             );
-            return LSM_DENY_EPERM;
+        };
+        if *nm != LSM_NET_MODE_ALLOWLIST {
+            return LSM_ALLOW;
         }
-        return LSM_ALLOW;
+        bump_stat(LSM_STAT_ATTEMPTS);
+        emit_event(
+            cgroup_id,
+            0,
+            0,
+            HOOK_LSM_SOCKET_SENDMSG,
+            LSM_DENY_EPERM,
+            LSM_ABSTRACT_UNIX_POLICY_ID,
+            0,
+            1,
+            0,
+        );
+        return LSM_DENY_EPERM;
     }
     if parsed.state == PARSE_SOCKADDR_ERR {
         return fail_closed_error(
@@ -711,6 +738,11 @@ pub fn lsm_socket_sendmsg(ctx: LsmContext) -> i32 {
     let (address, family, port) = (parsed.address, parsed.family, parsed.port);
     bump_stat(LSM_STAT_ATTEMPTS);
     let key = rule_key(address, family, port, protocol);
+    let mode = LSM_MODE.get(0).copied().unwrap_or(LSM_MODE_ENFORCE);
+    let net_mode = LSM_NET_MODE
+        .get(0)
+        .copied()
+        .unwrap_or(LSM_NET_MODE_DENYLIST);
     let bank = LSM_ACTIVE_BANK.get(0).copied().unwrap_or(0);
     let matched = if bank == 0 {
         unsafe { LSM_NET_DENY_0.get(&key).copied().unwrap_or(0) }

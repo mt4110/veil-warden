@@ -10,7 +10,9 @@ fi
 nix_path=$(command -v nix)
 bin="$HOME/.local/bin"
 mkdir -p "$repo/target/host-cli" "$bin"
-export WARDEN_REPO="$repo" WARDEN_NIX="$nix_path"
+warden_version=$(awk -F'"' '/^version = / { print $2; exit }' "$repo/crates/veil-warden/Cargo.toml")
+warden_git_sha=$(git -C "$repo" rev-parse --short HEAD 2>/dev/null || true)
+export WARDEN_REPO="$repo" WARDEN_NIX="$nix_path" WARDEN_VERSION="$warden_version" WARDEN_GIT_SHA="$warden_git_sha"
 nix --extra-experimental-features 'nix-command flakes' develop "path:$repo" --command \
   rustc --edition=2024 -D warnings -O "$repo/tools/host-cli/main.rs" -o "$repo/target/host-cli/veil-warden"
 # This installer requires Apple Silicon macOS; override Cargo's configured target too.
@@ -25,8 +27,11 @@ fi
 if [[ -e "$bin/veil-warden-preview" ]]; then
   cp -p "$bin/veil-warden-preview" "$bin/veil-warden-preview.backup-$(date +%Y%m%dT%H%M%S)-$$"
 fi
-cp "$repo/target/host-cli/veil-warden-preview" "$bin/veil-warden-preview"
-cp "$repo/target/host-cli/veil-warden" "$bin/veil-warden"
+# Atomic sibling copy + rename avoids Apple Silicon Mach-O code-sign cache invalidation.
+cp "$repo/target/host-cli/veil-warden-preview" "$bin/veil-warden-preview.tmp.$$"
+mv -f "$bin/veil-warden-preview.tmp.$$" "$bin/veil-warden-preview"
+cp "$repo/target/host-cli/veil-warden" "$bin/veil-warden.tmp.$$"
+mv -f "$bin/veil-warden.tmp.$$" "$bin/veil-warden"
 rc="${ZDOTDIR:-$HOME}/.zshrc"
 # shellcheck disable=SC2016
 line='export PATH="$HOME/.local/bin:$PATH" # veil-warden CLI'
