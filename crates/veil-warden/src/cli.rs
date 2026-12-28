@@ -143,6 +143,14 @@ fn parse_with_exe(
             "--reader-delay-ms" => {
                 reader_delay = args.next().ok_or("missing reader delay")?.parse()?
             }
+            "--version" | "-V" => {
+                println!(
+                    "veil-warden {} (commit {})",
+                    env!("CARGO_PKG_VERSION"),
+                    env!("VEIL_GIT_SHA")
+                );
+                return Ok(None);
+            }
             "--help" | "-h" => {
                 println!("Read-only preflight / 読み取り専用診断: veil-warden diagnose --help");
                 println!(
