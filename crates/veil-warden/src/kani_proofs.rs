@@ -71,7 +71,7 @@ fn kani_btf_header_validation_fail_closed() {
 }
 
 #[kani::proof]
-#[kani::unwind(40)]
+#[kani::unwind(10)]
 fn kani_scope_and_protocol_fail_closed() {
     // 1. Protocol parser: only exact tcp/TCP/udp/UDP succeed on bounded symbolic ASCII.
     let p_buf: [u8; 4] = kani::any();
@@ -93,7 +93,7 @@ fn kani_scope_and_protocol_fail_closed() {
     }
 
     // 2. Scope validator: bounded symbolic ASCII path must reject empty, root "/",
-    //    trailing slash, non-leading slash, and ".." traversal.
+    //    trailing slash, non-leading slash, and any path <= 8 bytes.
     let s_buf: [u8; 8] = kani::any();
     let s_len: usize = kani::any();
     kani::assume(s_len <= 8);
@@ -107,10 +107,12 @@ fn kani_scope_and_protocol_fail_closed() {
     if s_len == 0 || s_buf[0] != b'/' || s_buf[s_len - 1] == b'/' {
         assert!(scope_res.is_err());
     }
-    // Every valid scope must end with ".service" (len >= 9 for "/x.service") or equal TEST_SCOPE (len 31),
-    // so any scope of length <= 8 MUST fail closed.
     assert!(scope_res.is_err());
+}
 
+#[kani::proof]
+#[kani::unwind(40)]
+fn kani_scope_concrete_boundaries() {
     // Explicit concrete boundary checks for traversal, root, management exclusion, and valid service.
     assert!(validate_scope_bytes(b"").is_err());
     assert!(validate_scope_bytes(b"/").is_err());
