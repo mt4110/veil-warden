@@ -5,10 +5,12 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     error::Error,
-    fs::File,
-    io::Read,
+    fs::{DirBuilder, File, OpenOptions},
+    io::{Read, Write},
     path::{Path, PathBuf},
     process::Command,
+    sync::atomic::{AtomicU64, Ordering},
+    time::{SystemTime, UNIX_EPOCH},
 };
 use veil_warden_common::{POLICY_CAPACITY, RuleKey};
 
@@ -589,7 +591,68 @@ fn check_regular_bounded_file(path: &Path, label: &str) -> Result<(), Box<dyn Er
     Ok(())
 }
 
-fn read_bounded_utf8_file(path: &Path, label: &str) -> Result<String, Box<dyn Error>> {
+static SNAPSHOT_SEQ: AtomicU64 = AtomicU64::new(0);
+
+struct SnapshotDir {
+    dir: PathBuf,
+}
+
+impl Drop for SnapshotDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+struct BundleSnapshot {
+    _dir: SnapshotDir,
+    path: PathBuf,
+}
+
+impl BundleSnapshot {
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+fn write_private_bundle_snapshot(bytes: &[u8]) -> Result<BundleSnapshot, Box<dyn Error>> {
+    let seq = SNAPSHOT_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "veil-warden-bundle-{}-{seq}-{nanos}",
+        std::process::id()
+    ));
+
+    let mut builder = DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(&dir)?;
+    let dir_guard = SnapshotDir { dir: dir.clone() };
+
+    let path = dir.join("bundle-snapshot.json");
+    let mut open_opts = OpenOptions::new();
+    open_opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open_opts.mode(0o600);
+    }
+    let mut file = open_opts.open(&path)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+
+    Ok(BundleSnapshot {
+        _dir: dir_guard,
+        path,
+    })
+}
+
+fn read_bounded_bytes(path: &Path, label: &str) -> Result<Vec<u8>, Box<dyn Error>> {
     check_regular_bounded_file(path, label)?;
     let file = File::open(path)?;
     let mut buf = Vec::new();
@@ -602,22 +665,26 @@ fn read_bounded_utf8_file(path: &Path, label: &str) -> Result<String, Box<dyn Er
         )
         .into());
     }
-    Ok(String::from_utf8(buf)?)
+    Ok(buf)
 }
 
 pub fn verify_bundle(options: &VerifyOptions) -> Result<VerifiedPolicyBundle, Box<dyn Error>> {
-    let bundle_text = read_bounded_utf8_file(&options.bundle, "bundle")?;
+    let bundle_bytes = read_bounded_bytes(&options.bundle, "bundle")?;
+    let bundle_text = std::str::from_utf8(&bundle_bytes)?;
     check_regular_bounded_file(&options.envelope, "envelope")?;
 
-    let bundle =
-        parse_and_validate_bundle(&bundle_text, options.min_epoch, options.allow_any_host)?;
+    let bundle = parse_and_validate_bundle(bundle_text, options.min_epoch, options.allow_any_host)?;
+
+    // Bind cryptographic verification to the exact immutable bytes already parsed
+    // and validated in memory, eliminating TOCTOU against the original bundle path.
+    let snapshot = write_private_bundle_snapshot(&bundle_bytes)?;
 
     let mut cmd = Command::new(&options.presign_bin);
     cmd.arg("verify")
         .arg("--envelope")
         .arg(&options.envelope)
         .arg("--subject")
-        .arg(&options.bundle);
+        .arg(snapshot.path());
     for key in &options.public_keys {
         cmd.arg("--public-key").arg(key);
     }
@@ -1282,17 +1349,24 @@ printf '{{"verified":true,"monotonic_epoch":7,"signer_key_id":"ed25519:prod-sign
         );
         assert_eq!(verified.presign_signer_key_id, "ed25519:prod-signer-01");
 
-        // Verify exact presign CLI arguments passed
+        // Verify exact presign CLI arguments passed (with immutable snapshot as --subject)
         let recorded = std::fs::read_to_string(&args_log).unwrap();
         let recorded_lines: Vec<&str> = recorded.lines().collect();
+        assert_eq!(recorded_lines.len(), 18);
+        assert_eq!(recorded_lines[0], "verify");
+        assert_eq!(recorded_lines[1], "--envelope");
+        assert_eq!(recorded_lines[2], envelope.to_str().unwrap());
+        assert_eq!(recorded_lines[3], "--subject");
+        let subject_path = Path::new(recorded_lines[4]);
+        assert_ne!(subject_path, bundle.as_path());
         assert_eq!(
-            recorded_lines,
-            vec![
-                "verify",
-                "--envelope",
-                envelope.to_str().unwrap(),
-                "--subject",
-                bundle.to_str().unwrap(),
+            subject_path.file_name().and_then(|s| s.to_str()),
+            Some("bundle-snapshot.json")
+        );
+        assert!(!subject_path.exists(), "snapshot file must be cleaned up");
+        assert_eq!(
+            &recorded_lines[5..],
+            &[
                 "--public-key",
                 pubkey1.to_str().unwrap(),
                 "--public-key",
@@ -1365,5 +1439,79 @@ printf '{{"verified":true,"monotonic_epoch":7,"signer_key_id":"ed25519:prod-sign
         assert!(parse_json(&too_deep).is_err());
         let max_ok = format!("{}{}", "[".repeat(16), "]".repeat(16));
         assert!(parse_json(&max_ok).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn toctou_snapshot_passes_immutable_validated_bytes_to_presign() {
+        let dir = temp_dir("toctou-snapshot");
+        let bundle = dir.join("bundle.json");
+        let envelope = dir.join("bundle.presign.json");
+        let pubkey = dir.join("pub.key");
+        let captured_subject = dir.join("captured-subject.json");
+        let captured_path = dir.join("captured-path.txt");
+
+        let expected_bytes = valid_shared_bundle_json();
+        std::fs::write(&bundle, expected_bytes).unwrap();
+        std::fs::write(&envelope, r#"{"schema":"veil-presign-v1"}"#).unwrap();
+        std::fs::write(&pubkey, "pk").unwrap();
+
+        let mock = write_mock_presign(
+            &dir,
+            "mock-presign-capture",
+            &format!(
+                r#"subject=""
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "--subject" ]; then
+    subject="$2"
+    shift 2
+    continue
+  fi
+  shift
+done
+printf '%s' "$subject" > "{}"
+cp "$subject" "{}"
+printf '{{"verified":true,"monotonic_epoch":7,"signer_key_id":"ed25519:snap-key"}}\n'"#,
+                captured_path.display(),
+                captured_subject.display(),
+            ),
+        );
+
+        let opts = VerifyOptions {
+            bundle: bundle.clone(),
+            envelope,
+            public_keys: vec![pubkey],
+            min_epoch: 7,
+            presign_bin: mock,
+            now_unix: None,
+            allow_any_host: false,
+            json: false,
+        };
+        verify_bundle(&opts).unwrap();
+
+        let passed_path = PathBuf::from(std::fs::read_to_string(&captured_path).unwrap());
+        assert_ne!(
+            passed_path, bundle,
+            "presign must not verify the original mutable bundle path"
+        );
+        assert_eq!(
+            passed_path.file_name().and_then(|s| s.to_str()),
+            Some("bundle-snapshot.json")
+        );
+        assert!(
+            !passed_path.exists(),
+            "private snapshot file must be cleaned up on return"
+        );
+        assert!(
+            !passed_path.parent().unwrap().exists(),
+            "private snapshot directory must be cleaned up on return"
+        );
+        let observed_bytes = std::fs::read_to_string(&captured_subject).unwrap();
+        assert_eq!(
+            observed_bytes, expected_bytes,
+            "snapshot contents must match the exact validated bytes"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
