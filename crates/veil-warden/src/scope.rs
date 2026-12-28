@@ -35,36 +35,110 @@ pub fn validate_pin_dir(path: &Path) -> Result<(), &'static str> {
     Ok(())
 }
 
-pub fn validate_scope(scope: &str) -> Result<(), &'static str> {
-    if !scope.starts_with('/') || scope.len() > 1024 || scope.ends_with('/') {
+fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn bytes_starts_with(haystack: &[u8], prefix: &[u8]) -> bool {
+    if haystack.len() < prefix.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < prefix.len() {
+        if haystack[i] != prefix[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn bytes_ends_with(haystack: &[u8], suffix: &[u8]) -> bool {
+    if haystack.len() < suffix.len() {
+        return false;
+    }
+    let off = haystack.len() - suffix.len();
+    let mut i = 0;
+    while i < suffix.len() {
+        if haystack[off + i] != suffix[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+pub fn validate_scope_bytes(scope: &[u8]) -> Result<(), &'static str> {
+    if scope.is_empty() || scope[0] != b'/' || scope.len() > 1024 || scope[scope.len() - 1] == b'/'
+    {
         return Err("invalid cgroup path / cgroupパスが不正です");
     }
-    let components: Vec<_> = scope[1..].split('/').collect();
-    if components.iter().any(|c| {
-        c.is_empty()
-            || *c == "."
-            || *c == ".."
-            || !c
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"_.@:-".contains(&b))
-    }) {
-        return Err("unsupported cgroup path / 未対応のcgroupパスです");
+    let mut leaf_start = 1usize;
+    let mut leaf_end = 1usize;
+    let mut seg_start = 1usize;
+    let mut i = 1usize;
+    while i <= scope.len() {
+        if i == scope.len() || scope[i] == b'/' {
+            let seg = &scope[seg_start..i];
+            if seg.is_empty() || bytes_eq(seg, b".") || bytes_eq(seg, b"..") {
+                return Err("unsupported cgroup path / 未対応のcgroupパスです");
+            }
+            let mut k = 0;
+            while k < seg.len() {
+                let b = seg[k];
+                if !(b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'@' | b':' | b'-')) {
+                    return Err("unsupported cgroup path / 未対応のcgroupパスです");
+                }
+                k += 1;
+            }
+            leaf_start = seg_start;
+            leaf_end = i;
+            seg_start = i + 1;
+        }
+        i += 1;
     }
-    let leaf = components.last().ok_or("empty scope")?;
-    if !leaf.ends_with(".service") && scope != TEST_SCOPE {
+    let leaf = &scope[leaf_start..leaf_end];
+    if leaf.is_empty() {
+        return Err("empty scope");
+    }
+    if !bytes_ends_with(leaf, b".service") && !bytes_eq(scope, TEST_SCOPE.as_bytes()) {
         return Err(
             "select one service, not a parent slice / 親sliceではなく1サービスを指定してください",
         );
     }
-    if components.iter().any(|c| {
-        matches!(*c, "ssh.service" | "sshd.service" | "init.scope")
-            || c.starts_with("veil-warden")
-            || c.starts_with("ssh@")
-            || c.starts_with("sshd@")
-    }) {
-        return Err("management/self scope is excluded / 管理経路・自身は対象外です");
+    let mut seg_start = 1usize;
+    let mut j = 1usize;
+    while j <= scope.len() {
+        if j == scope.len() || scope[j] == b'/' {
+            let seg = &scope[seg_start..j];
+            if bytes_eq(seg, b"ssh.service")
+                || bytes_eq(seg, b"sshd.service")
+                || bytes_eq(seg, b"init.scope")
+                || bytes_starts_with(seg, b"veil-warden")
+                || bytes_starts_with(seg, b"ssh@")
+                || bytes_starts_with(seg, b"sshd@")
+            {
+                return Err("management/self scope is excluded / 管理経路・自身は対象外です");
+            }
+            seg_start = j + 1;
+        }
+        j += 1;
     }
     Ok(())
+}
+
+pub fn validate_scope(scope: &str) -> Result<(), &'static str> {
+    validate_scope_bytes(scope.as_bytes())
 }
 
 pub fn host_allowed(hostname: Option<&str>, allow_any_host: bool) -> bool {

@@ -52,26 +52,50 @@ fn read_btf_str(str_sec: &[u8], off: u32) -> &str {
     std::str::from_utf8(&tail[..end]).unwrap_or("")
 }
 
-pub fn parse_lsm_offsets_from_btf(data: &[u8]) -> Result<KernelLsmOffsets, String> {
+/// Pure fail-closed BTF header and section-bounds validation.
+/// Returns `(type_section, string_section)` without panicking or overflowing.
+pub fn parse_btf_sections(data: &[u8]) -> Result<(&[u8], &[u8]), &'static str> {
     if data.len() < 24 {
-        return Err("BTF blob truncated (< 24 bytes)".into());
+        return Err("BTF blob truncated (< 24 bytes)");
     }
     let magic = read_u16_le(data, 0).ok_or("missing BTF magic")?;
     if magic != BTF_MAGIC {
-        return Err(format!("unexpected BTF magic: 0x{magic:04x}"));
+        return Err("unexpected BTF magic");
     }
     let hdr_len = read_u32_le(data, 4).ok_or("missing hdr_len")? as usize;
+    if hdr_len < 24 {
+        return Err("BTF header length < 24 bytes");
+    }
     let type_off = read_u32_le(data, 8).ok_or("missing type_off")? as usize;
     let type_len = read_u32_le(data, 12).ok_or("missing type_len")? as usize;
     let str_off = read_u32_le(data, 16).ok_or("missing str_off")? as usize;
     let str_len = read_u32_le(data, 20).ok_or("missing str_len")? as usize;
 
+    let type_start = hdr_len
+        .checked_add(type_off)
+        .ok_or("BTF type section offset overflow")?;
+    let type_end = type_start
+        .checked_add(type_len)
+        .ok_or("BTF type section end overflow")?;
     let types = data
-        .get(hdr_len + type_off..hdr_len + type_off + type_len)
+        .get(type_start..type_end)
         .ok_or("BTF type section out of range")?;
+
+    let str_start = hdr_len
+        .checked_add(str_off)
+        .ok_or("BTF string section offset overflow")?;
+    let str_end = str_start
+        .checked_add(str_len)
+        .ok_or("BTF string section end overflow")?;
     let strs = data
-        .get(hdr_len + str_off..hdr_len + str_off + str_len)
+        .get(str_start..str_end)
         .ok_or("BTF string section out of range")?;
+
+    Ok((types, strs))
+}
+
+pub fn parse_lsm_offsets_from_btf(data: &[u8]) -> Result<KernelLsmOffsets, String> {
+    let (types, strs) = parse_btf_sections(data)?;
 
     let mut bprm_file = None;
     let mut file_inode = None;
