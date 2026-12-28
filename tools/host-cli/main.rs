@@ -15,6 +15,18 @@ use std::{
 type Result<T = ()> = std::result::Result<T, Box<dyn Error>>;
 const REPO: &str = env!("WARDEN_REPO");
 const NIX: &str = env!("WARDEN_NIX");
+const VERSION: &str = match option_env!("WARDEN_VERSION") {
+    Some(v) if !v.is_empty() => v,
+    _ => "0.6.1",
+};
+const GIT_SHA: Option<&str> = option_env!("WARDEN_GIT_SHA");
+
+fn version_string() -> String {
+    match GIT_SHA {
+        Some(sha) if !sha.is_empty() => format!("veil-warden {VERSION} (host-cli, commit {sha})"),
+        _ => format!("veil-warden {VERSION} (host-cli)"),
+    }
+}
 #[derive(Clone, Copy)]
 enum Language {
     Japanese,
@@ -254,7 +266,7 @@ press q or Ctrl+C. This command does not delete build artifacts or logs."
 }
 fn operation_lock() -> Result<fs::File> {
     use std::os::unix::fs::DirBuilderExt;
-    let dir = state().join("host-cli");
+    let dir = state()?.join("host-cli");
     fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
@@ -268,17 +280,19 @@ fn operation_lock() -> Result<fs::File> {
         .map_err(|_| "Another veil-warden operation is running")?;
     Ok(file)
 }
-fn state() -> PathBuf {
-    env::var_os("WARDEN_STATE_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            env::var_os("XDG_CACHE_HOME")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| {
-                    PathBuf::from(env::var_os("HOME").expect("HOME is required")).join(".cache")
-                })
-                .join("veil-warden-m0")
-        })
+fn state() -> Result<PathBuf> {
+    if let Some(dir) = env::var_os("WARDEN_STATE_DIR") {
+        return Ok(PathBuf::from(dir));
+    }
+    let base = match env::var_os("XDG_CACHE_HOME") {
+        Some(dir) => PathBuf::from(dir),
+        None => {
+            let home = env::var_os("HOME")
+                .ok_or("HOME environment variable is required when WARDEN_STATE_DIR and XDG_CACHE_HOME are unset")?;
+            PathBuf::from(home).join(".cache")
+        }
+    };
+    Ok(base.join("veil-warden-m0"))
 }
 fn label(role: &str) -> String {
     format!("com.mt4110.veil-warden.{role}")
@@ -357,10 +371,11 @@ fn start_job(role: &str) -> Result {
     if loaded(role)? {
         return Ok(());
     }
-    let dir = state().join("host-cli");
+    let state_dir = state()?;
+    let dir = state_dir.join("host-cli");
     fs::create_dir_all(&dir)?;
     let p = dir.join(format!("{role}.plist"));
-    let cache = fs::canonicalize(state())?;
+    let cache = fs::canonicalize(&state_dir)?;
     fs::write(
         &p,
         plist(
@@ -383,6 +398,7 @@ fn start_job(role: &str) -> Result {
     Ok(())
 }
 fn quiet_ready(role: &str) -> Result<bool> {
+    let state_dir = state()?;
     let mut c = if role == "builder" {
         let mut c = Command::new("ssh");
         c.args([
@@ -394,7 +410,7 @@ fn quiet_ready(role: &str) -> Result<bool> {
             "32222",
             "-i",
         ])
-        .arg(state().join("private/operator"))
+        .arg(state_dir.join("private/operator"))
         .args([
             "-o",
             "BatchMode=yes",
@@ -406,7 +422,7 @@ fn quiet_ready(role: &str) -> Result<bool> {
         ])
         .arg(format!(
             "UserKnownHostsFile={}",
-            state().join("bootstrap/known_hosts").display()
+            state_dir.join("bootstrap/known_hosts").display()
         ))
         .args(["builder@127.0.0.1", "true"]);
         c
@@ -436,7 +452,7 @@ fn wait_ready(role: &str, port: u16) -> Result {
         }
         thread::sleep(Duration::from_secs(1));
     }
-    Err(format!("{role} not ready after 900s. Logs: {}/host-cli/{role}.log; inspect status, then stop before retrying", state().display()).into())
+    Err(format!("{role} not ready after 900s. Logs: {}/host-cli/{role}.log; inspect status, then stop before retrying", state()?.display()).into())
 }
 fn ensure_builder() -> Result {
     if !reachable(32222) {
@@ -446,11 +462,14 @@ fn ensure_builder() -> Result {
     wait_ready("builder", 32222)
 }
 fn artifact(marker: &str, names: &[&str]) -> bool {
-    fs::read_to_string(state().join(marker)).is_ok_and(|p| {
-        names
-            .iter()
-            .all(|n| PathBuf::from(p.trim()).join(n).is_file())
-    })
+    state()
+        .ok()
+        .and_then(|s| fs::read_to_string(s.join(marker)).ok())
+        .is_some_and(|p| {
+            names
+                .iter()
+                .all(|n| PathBuf::from(p.trim()).join(n).is_file())
+        })
 }
 fn start() -> Result {
     let _lock = operation_lock()?;
@@ -486,7 +505,7 @@ fn start() -> Result {
     }
     wait_ready("sandbox", 32223)?;
     let report = script("ssh-vm.sh", &["sudo warden-preflight".into()]).output()?;
-    let log = state().join("host-cli/preflight.log");
+    let log = state()?.join("host-cli/preflight.log");
     fs::write(&log, &report.stdout)?;
     if !report.status.success() {
         eprint!("{}", String::from_utf8_lossy(&report.stderr));
@@ -527,9 +546,10 @@ fn stop() -> Result {
     Ok(())
 }
 
-fn parse_invocation(args: Vec<String>) -> Result<(Language, bool, Vec<String>)> {
+fn parse_invocation(args: Vec<String>) -> Result<(Language, bool, bool, Vec<String>)> {
     let mut language = None;
     let mut show_help = false;
+    let mut show_version = false;
     let mut command_args = Vec::new();
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
@@ -539,12 +559,14 @@ fn parse_invocation(args: Vec<String>) -> Result<(Language, bool, Vec<String>)> 
                 language = Some(Language::parse(&value)?);
             }
             "-h" | "--help" => show_help = true,
+            "-V" | "--version" => show_version = true,
             _ => command_args.push(arg),
         }
     }
     Ok((
         language.unwrap_or_else(preferred_language),
         show_help,
+        show_version,
         command_args,
     ))
 }
@@ -567,7 +589,11 @@ fn main() -> Result {
     if env::consts::OS != "macos" || env::consts::ARCH != "aarch64" {
         return Err("Host CLI requires an Apple Silicon Mac".into());
     }
-    let (language, show_help, args) = parse_invocation(env::args().skip(1).collect())?;
+    let (language, show_help, show_version, args) = parse_invocation(env::args().skip(1).collect())?;
+    if show_version {
+        println!("{}", version_string());
+        return Ok(());
+    }
     let help_alias = args.first().is_some_and(|arg| arg == "help");
     if show_help || help_alias {
         let command = if help_alias {
@@ -620,7 +646,7 @@ fn main() -> Result {
             for (role, port) in [("builder", 32222), ("sandbox", 32223)] {
                 println!("{role}: SSH={} managed={}", reachable(port), loaded(role)?);
             }
-            println!("Checkout: {REPO}\nState: {}", state().display());
+            println!("Checkout: {REPO}\nState: {}", state()?.display());
         }
         "stop" if rest.is_empty() => stop()?,
         _ => {
@@ -646,6 +672,18 @@ mod tests {
         assert!(p.contains("/bin:&quot;path&quot;"));
         assert!(p.contains("<key>KeepAlive</key><false/>"));
         assert!(p.contains("<string>__vm</string>"));
+    }
+
+    #[test]
+    fn parse_invocation_supports_version_flags() {
+        for flag in ["-V", "--version"] {
+            let (_lang, help, version, rest) =
+                parse_invocation(vec![flag.to_string()]).expect("version flag should parse");
+            assert!(!help);
+            assert!(version);
+            assert!(rest.is_empty());
+        }
+        assert!(version_string().starts_with("veil-warden "));
     }
 }
 
