@@ -3,16 +3,24 @@ on:
   pull_request:
   push:
     branches: [main]
-permissions:
-  contents: read
+permissions: {}
 jobs:
   checks:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Verify zero Python files
+        run: |
+          if git ls-files '*.py' '*.pyi' '*.pyw' 'pyproject.toml' 'requirements*.txt' | grep -q .; then
+            echo "ERROR: Python files found in repository"
+            git ls-files '*.py' '*.pyi' '*.pyw' 'pyproject.toml' 'requirements*.txt'
+            exit 1
+          fi
       - uses: cachix/install-nix-action@6318fe6cd5deb648d66c8525c509e1bf68284989 # v31
       - name: Static checks and architecture guards
         run: nix develop "path:$PWD" --command ./scripts/check.sh

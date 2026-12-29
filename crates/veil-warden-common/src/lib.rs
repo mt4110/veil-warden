@@ -126,6 +126,220 @@ pub const LSM_FAIL_CLOSED_REASON_LAYOUT: u32 = 0xfffe;
 pub const LSM_FAIL_CLOSED_REASON_READ_ERR: u32 = 0xfffd;
 pub const LSM_PTRACE_POLICY_ID: u32 = 0xfffc;
 pub const LSM_ABSTRACT_UNIX_POLICY_ID: u32 = 0xfffb;
+pub const LSM_LAN_LATERAL_POLICY_ID: u32 = 0xfffa;
+
+/// Indices into `LSM_LAN_GUARD_CFG` array (`Array<u32>` so userspace needs zero `unsafe` Pod impls).
+pub const LAN_CFG_ENABLED: u32 = 0;
+pub const LAN_CFG_PORT_MASK: u32 = 1;
+pub const LAN_CFG_SCOPE_MASK: u32 = 2;
+pub const LAN_CFG_ENTRIES: u32 = 3;
+
+pub const LAN_PORT_SSH: u16 = 22;
+pub const LAN_PORT_SMB: u16 = 445;
+pub const LAN_PORT_NFS: u16 = 2049;
+pub const LAN_PORT_K3S_API: u16 = 6443;
+pub const LAN_LATERAL_PORTS: [u16; 4] =
+    [LAN_PORT_SSH, LAN_PORT_SMB, LAN_PORT_NFS, LAN_PORT_K3S_API];
+
+pub const LAN_PORT_BIT_SSH: u32 = 1 << 0;
+pub const LAN_PORT_BIT_SMB: u32 = 1 << 1;
+pub const LAN_PORT_BIT_NFS: u32 = 1 << 2;
+pub const LAN_PORT_BIT_K3S_API: u32 = 1 << 3;
+pub const LAN_PORT_MASK_ALL: u32 =
+    LAN_PORT_BIT_SSH | LAN_PORT_BIT_SMB | LAN_PORT_BIT_NFS | LAN_PORT_BIT_K3S_API;
+
+pub const LAN_SCOPE_BIT_RFC1918: u32 = 1 << 0;
+pub const LAN_SCOPE_BIT_IPV6_ULA: u32 = 1 << 1;
+pub const LAN_SCOPE_BIT_IPV6_LINK_LOCAL: u32 = 1 << 2;
+pub const LAN_SCOPE_BIT_IPV4_LINK_LOCAL: u32 = 1 << 3;
+pub const LAN_SCOPE_BIT_IPV4_CGNAT: u32 = 1 << 4;
+pub const LAN_SCOPE_MASK_ALL: u32 = LAN_SCOPE_BIT_RFC1918
+    | LAN_SCOPE_BIT_IPV6_ULA
+    | LAN_SCOPE_BIT_IPV6_LINK_LOCAL
+    | LAN_SCOPE_BIT_IPV4_LINK_LOCAL
+    | LAN_SCOPE_BIT_IPV4_CGNAT;
+
+/// Zero-padding 16-byte `#[repr(C)]` LAN lateral-movement guard configuration shared across
+/// eBPF LSM hooks, userspace policy evaluators, and Kani proofs.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LanLateralConfig {
+    pub enabled: u32,
+    pub port_mask: u32,
+    pub scope_mask: u32,
+    pub reserved: u32,
+}
+
+impl LanLateralConfig {
+    pub const fn disabled() -> Self {
+        Self {
+            enabled: 0,
+            port_mask: 0,
+            scope_mask: 0,
+            reserved: 0,
+        }
+    }
+
+    pub const fn hardened_default() -> Self {
+        Self {
+            enabled: 1,
+            port_mask: LAN_PORT_MASK_ALL,
+            scope_mask: LAN_SCOPE_MASK_ALL,
+            reserved: 0,
+        }
+    }
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<LanLateralConfig>() == 16);
+    assert!(core::mem::align_of::<LanLateralConfig>() == 4);
+    assert!(core::mem::offset_of!(LanLateralConfig, enabled) == 0);
+    assert!(core::mem::offset_of!(LanLateralConfig, port_mask) == 4);
+    assert!(core::mem::offset_of!(LanLateralConfig, scope_mask) == 8);
+    assert!(core::mem::offset_of!(LanLateralConfig, reserved) == 12);
+};
+
+/// Returns `true` if `octets` is inside RFC 1918 private IPv4 ranges:
+/// `10.0.0.0/8`, `172.16.0.0/12`, or `192.168.0.0/16`.
+pub const fn is_rfc1918_ipv4(octets: [u8; 4]) -> bool {
+    octets[0] == 10
+        || (octets[0] == 172 && (octets[1] & 0xf0) == 16)
+        || (octets[0] == 192 && octets[1] == 168)
+}
+
+/// Returns `true` if `octets` is inside IPv4 Link-Local range `169.254.0.0/16` (RFC 3927).
+pub const fn is_ipv4_link_local(octets: [u8; 4]) -> bool {
+    octets[0] == 169 && octets[1] == 254
+}
+
+/// Returns `true` if `octets` is inside IPv4 Shared Address Space / CGNAT / overlay
+/// range `100.64.0.0/10` (RFC 6598).
+pub const fn is_ipv4_cgnat(octets: [u8; 4]) -> bool {
+    octets[0] == 100 && (octets[1] & 0xc0) == 64
+}
+
+const fn ipv4_lan_scope_bit(octets: [u8; 4]) -> u32 {
+    if is_rfc1918_ipv4(octets) {
+        LAN_SCOPE_BIT_RFC1918
+    } else if is_ipv4_link_local(octets) {
+        LAN_SCOPE_BIT_IPV4_LINK_LOCAL
+    } else if is_ipv4_cgnat(octets) {
+        LAN_SCOPE_BIT_IPV4_CGNAT
+    } else {
+        0
+    }
+}
+
+/// Returns `true` if `octets` is inside IPv6 Unique Local Address range `fc00::/7`.
+pub const fn is_ipv6_ula(octets: [u8; 16]) -> bool {
+    (octets[0] & 0xfe) == 0xfc
+}
+
+/// Returns `true` if `octets` is inside IPv6 Link-Local range `fe80::/10`.
+pub const fn is_ipv6_link_local(octets: [u8; 16]) -> bool {
+    octets[0] == 0xfe && (octets[1] & 0xc0) == 0x80
+}
+
+const fn is_ipv4_mapped_v6(octets: [u8; 16]) -> bool {
+    octets[0] == 0
+        && octets[1] == 0
+        && octets[2] == 0
+        && octets[3] == 0
+        && octets[4] == 0
+        && octets[5] == 0
+        && octets[6] == 0
+        && octets[7] == 0
+        && octets[8] == 0
+        && octets[9] == 0
+        && octets[10] == 0xff
+        && octets[11] == 0xff
+}
+
+/// Classify a destination address into a LAN lateral scope bit (`0` if public or loopback).
+/// Normalizes IPv4-mapped IPv6 (`::ffff:a.b.c.d`) so RFC 1918, IPv4 link-local (`169.254.0.0/16`),
+/// and CGNAT/overlay (`100.64.0.0/10`) rules cannot be bypassed.
+pub const fn lan_address_scope_bit(address: [u8; 16], family: u8) -> u32 {
+    if family == 4 {
+        ipv4_lan_scope_bit([address[0], address[1], address[2], address[3]])
+    } else if family == 6 {
+        if is_ipv4_mapped_v6(address) {
+            ipv4_lan_scope_bit([address[12], address[13], address[14], address[15]])
+        } else if is_ipv6_ula(address) {
+            LAN_SCOPE_BIT_IPV6_ULA
+        } else if is_ipv6_link_local(address) {
+            LAN_SCOPE_BIT_IPV6_LINK_LOCAL
+        } else {
+            0
+        }
+    } else {
+        0
+    }
+}
+
+/// Map a management port (`22` SSH, `445` SMB, `2049` NFS, `6443` K3s API) to its bitmask bit.
+pub const fn lan_management_port_bit(port: u16) -> u32 {
+    match port {
+        LAN_PORT_SSH => LAN_PORT_BIT_SSH,
+        LAN_PORT_SMB => LAN_PORT_BIT_SMB,
+        LAN_PORT_NFS => LAN_PORT_BIT_NFS,
+        LAN_PORT_K3S_API => LAN_PORT_BIT_K3S_API,
+        _ => 0,
+    }
+}
+
+/// Returns `true` when `(address, family, port, protocol)` targets a protected LAN lateral
+/// management port under `config`.
+pub const fn is_lan_lateral_probe(
+    config: LanLateralConfig,
+    address: [u8; 16],
+    family: u8,
+    port: u16,
+    protocol: u8,
+) -> bool {
+    if config.enabled == 0 {
+        return false;
+    }
+    if protocol != TCP && protocol != UDP {
+        return false;
+    }
+    (lan_management_port_bit(port) & config.port_mask) != 0
+        && (lan_address_scope_bit(address, family) & config.scope_mask) != 0
+}
+
+/// Pure LAN lateral-movement LSM verdict shared between eBPF hooks, userspace, and Kani proofs.
+/// Explicitly allowlisted management/hub endpoints return `LSM_ALLOW` (0% FP); unauthorized
+/// lateral probes to protected LAN management ports return `LSM_DENY_EPERM` in enforce mode.
+#[allow(clippy::too_many_arguments)]
+pub const fn lsm_lan_lateral_verdict(
+    prior_retval: i32,
+    in_scope: bool,
+    cgroup_revoked: bool,
+    mode: u32,
+    config: LanLateralConfig,
+    address: [u8; 16],
+    family: u8,
+    port: u16,
+    protocol: u8,
+    allowlisted: bool,
+) -> i32 {
+    if prior_retval != 0 {
+        return prior_retval;
+    }
+    if !in_scope {
+        return LSM_ALLOW;
+    }
+    if cgroup_revoked {
+        return LSM_DENY_EPERM;
+    }
+    if mode != LSM_MODE_ENFORCE {
+        return LSM_ALLOW;
+    }
+    if is_lan_lateral_probe(config, address, family, port, protocol) && !allowlisted {
+        LSM_DENY_EPERM
+    } else {
+        LSM_ALLOW
+    }
+}
 
 pub const LSM_STAT_ATTEMPTS: u32 = 0;
 pub const LSM_STAT_DENIED: u32 = 1;
@@ -380,6 +594,212 @@ mod lsm_policy_tests {
             LSM_ALLOW
         );
     }
+
+    #[test]
+    fn lan_lateral_guard_blocks_unauthorized_lan_management_ports_and_allows_explicit_hub() {
+        let cfg = LanLateralConfig::hardened_default();
+
+        // RFC1918 IPv4 boundaries
+        assert!(is_rfc1918_ipv4([10, 0, 0, 1]));
+        assert!(is_rfc1918_ipv4([172, 16, 0, 1]));
+        assert!(is_rfc1918_ipv4([172, 31, 255, 254]));
+        assert!(is_rfc1918_ipv4([192, 168, 1, 10]));
+        assert!(!is_rfc1918_ipv4([172, 15, 255, 255]));
+        assert!(!is_rfc1918_ipv4([172, 32, 0, 1]));
+        assert!(!is_rfc1918_ipv4([127, 0, 0, 1]));
+        assert!(!is_rfc1918_ipv4([8, 8, 8, 8]));
+
+        // IPv4 link-local (169.254.0.0/16) and CGNAT/overlay (100.64.0.0/10) boundaries
+        assert!(is_ipv4_link_local([169, 254, 0, 1]));
+        assert!(is_ipv4_link_local([169, 254, 169, 254]));
+        assert!(!is_ipv4_link_local([169, 253, 255, 255]));
+        assert!(!is_ipv4_link_local([169, 255, 0, 1]));
+        assert!(is_ipv4_cgnat([100, 64, 0, 1]));
+        assert!(is_ipv4_cgnat([100, 127, 255, 254]));
+        assert!(!is_ipv4_cgnat([100, 63, 255, 255]));
+        assert!(!is_ipv4_cgnat([100, 128, 0, 1]));
+
+        let mut ll4 = [0u8; 16];
+        ll4[..4].copy_from_slice(&[169, 254, 10, 20]);
+        assert_eq!(lan_address_scope_bit(ll4, 4), LAN_SCOPE_BIT_IPV4_LINK_LOCAL);
+        let mut mapped_ll4 = [0u8; 16];
+        mapped_ll4[10] = 0xff;
+        mapped_ll4[11] = 0xff;
+        mapped_ll4[12..16].copy_from_slice(&[169, 254, 10, 20]);
+        assert_eq!(
+            lan_address_scope_bit(mapped_ll4, 6),
+            LAN_SCOPE_BIT_IPV4_LINK_LOCAL
+        );
+
+        let mut cgnat = [0u8; 16];
+        cgnat[..4].copy_from_slice(&[100, 64, 1, 5]);
+        assert_eq!(lan_address_scope_bit(cgnat, 4), LAN_SCOPE_BIT_IPV4_CGNAT);
+        let mut mapped_cgnat = [0u8; 16];
+        mapped_cgnat[10] = 0xff;
+        mapped_cgnat[11] = 0xff;
+        mapped_cgnat[12..16].copy_from_slice(&[100, 127, 0, 9]);
+        assert_eq!(
+            lan_address_scope_bit(mapped_cgnat, 6),
+            LAN_SCOPE_BIT_IPV4_CGNAT
+        );
+        assert_eq!(
+            lsm_lan_lateral_verdict(
+                0,
+                true,
+                false,
+                LSM_MODE_ENFORCE,
+                cfg,
+                ll4,
+                4,
+                LAN_PORT_SSH,
+                TCP,
+                false
+            ),
+            LSM_DENY_EPERM
+        );
+        assert_eq!(
+            lsm_lan_lateral_verdict(
+                0,
+                true,
+                false,
+                LSM_MODE_ENFORCE,
+                cfg,
+                cgnat,
+                4,
+                LAN_PORT_K3S_API,
+                TCP,
+                false
+            ),
+            LSM_DENY_EPERM
+        );
+
+        // IPv6 ULA (fc00::/7) and link-local (fe80::/10) boundaries
+        let mut ula = [0u8; 16];
+        ula[0] = 0xfd;
+        ula[15] = 1;
+        assert!(is_ipv6_ula(ula));
+        let mut not_ula = [0u8; 16];
+        not_ula[0] = 0xfb;
+        assert!(!is_ipv6_ula(not_ula));
+
+        let mut ll = [0u8; 16];
+        ll[0] = 0xfe;
+        ll[1] = 0x80;
+        ll[15] = 2;
+        assert!(is_ipv6_link_local(ll));
+        let mut not_ll = [0u8; 16];
+        not_ll[0] = 0xfe;
+        not_ll[1] = 0xc0;
+        assert!(!is_ipv6_link_local(not_ll));
+
+        // IPv4-mapped IPv6 RFC1918 address cannot bypass guard
+        let mut mapped_10 = [0u8; 16];
+        mapped_10[10] = 0xff;
+        mapped_10[11] = 0xff;
+        mapped_10[12..16].copy_from_slice(&[10, 1, 2, 3]);
+        assert_eq!(lan_address_scope_bit(mapped_10, 6), LAN_SCOPE_BIT_RFC1918);
+
+        // All 4 management ports over TCP/UDP denied when not allowlisted
+        for port in LAN_LATERAL_PORTS {
+            for proto in [TCP, UDP] {
+                assert_eq!(
+                    lsm_lan_lateral_verdict(
+                        0,
+                        true,
+                        false,
+                        LSM_MODE_ENFORCE,
+                        cfg,
+                        mapped_10,
+                        6,
+                        port,
+                        proto,
+                        false
+                    ),
+                    LSM_DENY_EPERM
+                );
+                assert_eq!(
+                    lsm_lan_lateral_verdict(
+                        0,
+                        true,
+                        false,
+                        LSM_MODE_ENFORCE,
+                        cfg,
+                        ula,
+                        6,
+                        port,
+                        proto,
+                        false
+                    ),
+                    LSM_DENY_EPERM
+                );
+                assert_eq!(
+                    lsm_lan_lateral_verdict(
+                        0,
+                        true,
+                        false,
+                        LSM_MODE_ENFORCE,
+                        cfg,
+                        ll,
+                        6,
+                        port,
+                        proto,
+                        false
+                    ),
+                    LSM_DENY_EPERM
+                );
+                // Explicitly allowlisted hub passes with 0 FP
+                assert_eq!(
+                    lsm_lan_lateral_verdict(
+                        0,
+                        true,
+                        false,
+                        LSM_MODE_ENFORCE,
+                        cfg,
+                        mapped_10,
+                        6,
+                        port,
+                        proto,
+                        true
+                    ),
+                    LSM_ALLOW
+                );
+            }
+        }
+
+        // Non-management port (443) on LAN passes; management port on loopback/public passes
+        assert_eq!(
+            lsm_lan_lateral_verdict(
+                0,
+                true,
+                false,
+                LSM_MODE_ENFORCE,
+                cfg,
+                ula,
+                6,
+                443,
+                TCP,
+                false
+            ),
+            LSM_ALLOW
+        );
+        let mut pub_ip = [0u8; 16];
+        pub_ip[..4].copy_from_slice(&[198, 51, 100, 10]);
+        assert_eq!(
+            lsm_lan_lateral_verdict(
+                0,
+                true,
+                false,
+                LSM_MODE_ENFORCE,
+                cfg,
+                pub_ip,
+                4,
+                LAN_PORT_SSH,
+                TCP,
+                false
+            ),
+            LSM_ALLOW
+        );
+    }
 }
 #[cfg(test)]
 mod policy_tests {
@@ -532,5 +952,42 @@ mod kani_proofs {
         // Fail-closed error helper denies in enforce mode.
         assert!(lsm_fail_closed_on_error(LSM_MODE_ENFORCE) == LSM_DENY_EPERM);
         assert!(lsm_fail_closed_on_error(LSM_MODE_OBSERVE) == LSM_ALLOW);
+
+        // LAN lateral-movement guard invariants:
+        // out-of-scope untouched, allowlisted endpoints pass, unauthorized RFC1918/ULA/LL
+        // probes to protected ports denied in enforce mode.
+        let lan_addr: [u8; 16] = kani::any();
+        let lan_fam: u8 = kani::any();
+        let lan_port: u16 = kani::any();
+        let lan_proto: u8 = kani::any();
+        let lan_allowlisted: bool = kani::any();
+        let lan_cfg = LanLateralConfig::hardened_default();
+        let lan_v = lsm_lan_lateral_verdict(
+            prior,
+            in_scope,
+            revoked,
+            lsm_mode,
+            lan_cfg,
+            lan_addr,
+            lan_fam,
+            lan_port,
+            lan_proto,
+            lan_allowlisted,
+        );
+        if prior != 0 {
+            assert!(lan_v == prior);
+        } else if !in_scope {
+            assert!(lan_v == LSM_ALLOW);
+        } else if revoked {
+            assert!(lan_v == LSM_DENY_EPERM);
+        } else if lsm_mode != LSM_MODE_ENFORCE {
+            assert!(lan_v == LSM_ALLOW);
+        } else if lan_allowlisted {
+            assert!(lan_v == LSM_ALLOW);
+        } else if is_lan_lateral_probe(lan_cfg, lan_addr, lan_fam, lan_port, lan_proto) {
+            assert!(lan_v == LSM_DENY_EPERM);
+        } else {
+            assert!(lan_v == LSM_ALLOW);
+        }
     }
 }

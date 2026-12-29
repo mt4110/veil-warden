@@ -47,6 +47,72 @@ pub(crate) fn is_regular_non_symlink(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file() && !meta.is_symlink())
 }
 
+#[cfg(unix)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn unix_open_nofollow_flags() -> i32 {
+    #[cfg(target_os = "linux")]
+    {
+        rustix::fs::OFlags::NOFOLLOW.bits() as i32
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // macOS <sys/fcntl.h>: O_NOFOLLOW = 0x0100
+        0x0100
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        0
+    }
+}
+
+#[cfg(unix)]
+pub(crate) fn unix_open_nofollow_nonblock_flags() -> i32 {
+    #[cfg(target_os = "linux")]
+    {
+        (rustix::fs::OFlags::NOFOLLOW.bits() | rustix::fs::OFlags::NONBLOCK.bits()) as i32
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // macOS <sys/fcntl.h>: O_NONBLOCK = 0x0004, O_NOFOLLOW = 0x0100
+        0x0004 | 0x0100
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        0
+    }
+}
+
+/// Open a regular non-symlink file read-only with `O_NOFOLLOW | O_NONBLOCK` on Unix
+/// followed by `fstat` (`is_file()`) verification to prevent symlink/FIFO swap races.
+pub(crate) fn open_regular_readonly(
+    path: &Path,
+    label: &str,
+) -> Result<std::fs::File, Box<dyn std::error::Error>> {
+    if !is_regular_non_symlink(path) {
+        return Err(format!(
+            "{label} must be a regular non-symlink file: {}",
+            path.display()
+        )
+        .into());
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(unix_open_nofollow_nonblock_flags());
+    }
+    let file = opts.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(format!(
+            "{label} must be a regular non-symlink file: {}",
+            path.display()
+        )
+        .into());
+    }
+    Ok(file)
+}
+
 fn is_dir_non_symlink(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir() && !meta.is_symlink())
 }
@@ -154,7 +220,7 @@ fn parse_with_exe(
             "--help" | "-h" => {
                 println!("Read-only preflight / 読み取り専用診断: veil-warden diagnose --help");
                 println!(
-                    "veil-warden [--object PATH] [--cgroup /slice/app.service] [--allow-any-host] [--log-format text|json] [--interval-ms 10..60000] [--samples N]\nStandalone --dry-run: in-memory TUI tutorial (no BPF, sockets, or real rules).\nOmitted --object auto-detects a non-symlink veil-warden-ebpf next to the binary or in ../lib/veil-warden/.\nDefault: egress SKB counter. Add connect for TCP/UDP connect & UDP sendmsg attempts.\nconnect: [--duration-ms 0..600000] [--reader-delay-ms 0..1000 diagnostic]\nDefault observe; connect [--tui] [--enforce] [--deny IP PORT] [--deny-udp IP PORT] [--pin-dir /sys/fs/bpf/... [--keep-pinned-on-exit]].\nconnect: [--scan-argv PID:START_TICKS] one explicit target-process snapshot; warning only.\nRuntime: policy [--allow-any-host] list | add IP PORT [tcp|udp] | remove IP PORT [tcp|udp] | add-udp IP PORT | remove-udp IP PORT | replace IP PORT [IP PORT ...].\nSigned bundle: policy-bundle verify --bundle PATH --envelope PATH --public-key PATH [--min-epoch N] [--presign-bin BIN] [--now-unix TS] [--allow-any-host] [--json]."
+                    "veil-warden [--object PATH] [--cgroup /slice/app.service] [--allow-any-host] [--log-format text|json] [--interval-ms 10..60000] [--samples N]\nStandalone --dry-run: in-memory TUI tutorial (no BPF, sockets, or real rules).\nOmitted --object auto-detects a non-symlink veil-warden-ebpf next to the binary or in ../lib/veil-warden/.\nDefault: egress SKB counter. Add connect for TCP/UDP connect & UDP sendmsg attempts.\nconnect: [--duration-ms 0..600000] [--reader-delay-ms 0..1000 diagnostic]\nDefault observe; connect [--tui] [--enforce] [--deny IP PORT] [--deny-udp IP PORT] [--pin-dir /sys/fs/bpf/... [--keep-pinned-on-exit]].\nconnect: [--scan-argv PID:START_TICKS] one explicit target-process snapshot; warning only.\nRuntime: policy [--allow-any-host] list | add IP PORT [tcp|udp] | remove IP PORT [tcp|udp] | add-udp IP PORT | remove-udp IP PORT | replace IP PORT [IP PORT ...].\nSigned bundle: policy-bundle verify --bundle PATH --envelope PATH --public-key PATH [--min-epoch N] [--presign-bin BIN] [--now-unix TS] [--allow-any-host] [--json].\nLAN lateral guard: lan-guard eval [--mode enforce|observe] [--ports 22,445,2049,6443] [--allow IP:PORT[/tcp|/udp]]... [--probe IP:PORT[/tcp|/udp]]... [--probe-file PATH] [--json]."
                 );
                 return Ok(None);
             }
