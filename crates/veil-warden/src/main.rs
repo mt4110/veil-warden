@@ -10,6 +10,7 @@ mod dry_run;
 mod events;
 #[cfg(kani)]
 mod kani_proofs;
+mod lan_lateral;
 #[cfg(target_os = "linux")]
 mod loader;
 #[cfg(target_os = "linux")]
@@ -40,6 +41,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     if args.first().is_some_and(|arg| arg == "policy-bundle") {
         return policy_bundle::run(&args[1..]);
+    }
+    if args.first().is_some_and(|arg| arg == "lan-guard") {
+        return lan_lateral::run(&args[1..]);
     }
     if args.first().is_some_and(|arg| arg == "test-loopback") {
         #[cfg(target_os = "linux")]

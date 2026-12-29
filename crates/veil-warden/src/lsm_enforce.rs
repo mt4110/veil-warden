@@ -17,15 +17,18 @@ use aya::{
     maps::{Array, HashMap, MapInfo, MapType, PerCpuArray},
     programs::links::{FdLink, PinnedLink},
 };
-use std::fs;
-use std::net::IpAddr;
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
+    Arc, OnceLock,
+    atomic::{AtomicBool, AtomicU64, Ordering},
 };
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use veil_warden_common::*;
+
+const MAX_PRESIGN_LIST_BYTES: usize = 256 * 1024;
 
 type Error = Box<dyn std::error::Error>;
 
@@ -38,6 +41,8 @@ Options:
   --allow-exec PATH               Allow ELF executable by (dev, ino) (repeatable)
   --deny-file PATH                Deny file open by (dev, ino) (repeatable)
   --net-rule IP:PORT[/tcp|/udp]   Allowlist or denylist endpoint rule (repeatable)
+  --lan-lateral-guard             Block unauthorized LAN lateral movement (RFC1918/link-local/CGNAT/ULA ports 22,445,2049,6443)
+  --lan-allow IP:PORT[/tcp|/udp]  Explicitly allowlist an authorized LAN hub/management endpoint (repeatable; also synced into net allowlist when --net-mode allowlist)
   --presign-list PATH             Newline-delimited verified executable list (from veil-presign)
   --kill-flag-file PATH           If this file exists, immediately revoke cgroup in kernel
   --duration-secs N               Run for N seconds then cleanly detach (omit to run until SIGINT/SIGTERM)
@@ -56,6 +61,8 @@ pub struct LsmEnforceConfig {
     pub allow_exec_paths: Vec<PathBuf>,
     pub deny_file_paths: Vec<PathBuf>,
     pub net_rules: Vec<RuleKey>,
+    pub lan_lateral_guard: bool,
+    pub lan_allow_rules: Vec<RuleKey>,
     pub kill_flag_file: Option<PathBuf>,
     pub duration_secs: Option<u64>,
     pub ready_file: Option<PathBuf>,
@@ -77,20 +84,52 @@ pub fn parse_net_rule(spec: &str) -> Result<RuleKey, Error> {
         .rsplit_once(':')
         .ok_or_else(|| format!("invalid net rule `{spec}` (expected IP:PORT[/tcp|/udp])"))?;
     let ip_clean = ip_str.trim_start_matches('[').trim_end_matches(']');
-    let ip: IpAddr = ip_clean.parse()?;
-    let port: u16 = port_str.parse()?;
-    let mut address = [0u8; 16];
-    let family = match ip {
-        IpAddr::V4(v4) => {
-            address[..4].copy_from_slice(&v4.octets());
-            4u8
+    crate::policy::key_with_protocol(ip_clean, port_str, proto)
+}
+
+fn read_presign_list(path: &Path) -> Result<Vec<PathBuf>, Error> {
+    let file = crate::cli::open_regular_readonly(path, "presign-list")?;
+    let mut bytes = Vec::new();
+    file.take((MAX_PRESIGN_LIST_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_PRESIGN_LIST_BYTES {
+        return Err(format!(
+            "presign-list exceeds maximum size of {MAX_PRESIGN_LIST_BYTES} bytes: {}",
+            path.display()
+        )
+        .into());
+    }
+    let text = std::str::from_utf8(&bytes)?;
+    let mut paths = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if !trimmed.is_empty() && !trimmed.starts_with('#') {
+            paths.push(PathBuf::from(trimmed));
         }
-        IpAddr::V6(v6) => {
-            address = v6.octets();
-            6u8
+    }
+    Ok(paths)
+}
+
+fn effective_net_map_rules(cfg: &LsmEnforceConfig) -> Result<Vec<RuleKey>, Error> {
+    let mut rules = Vec::with_capacity(cfg.net_rules.len() + cfg.lan_allow_rules.len());
+    for &k in &cfg.net_rules {
+        if !rules.contains(&k) {
+            rules.push(k);
         }
-    };
-    Ok(rule_key(address, family, port, proto))
+    }
+    if cfg.net_mode == LSM_NET_MODE_ALLOWLIST {
+        for &k in &cfg.lan_allow_rules {
+            if !rules.contains(&k) {
+                rules.push(k);
+            }
+        }
+    }
+    if rules.len() > LSM_POLICY_CAPACITY as usize {
+        return Err(
+            format!("combined network rules exceed capacity ({LSM_POLICY_CAPACITY})").into(),
+        );
+    }
+    Ok(rules)
 }
 
 pub fn parse_enforce_args(args: &[String]) -> Result<Option<LsmEnforceConfig>, Error> {
@@ -104,6 +143,8 @@ pub fn parse_enforce_args(args: &[String]) -> Result<Option<LsmEnforceConfig>, E
     let mut allow_exec_paths = Vec::new();
     let mut deny_file_paths = Vec::new();
     let mut net_rules = Vec::new();
+    let mut lan_lateral_guard = false;
+    let mut lan_allow_rules = Vec::new();
     let mut kill_flag_file = None;
     let mut duration_secs = None;
     let mut ready_file = None;
@@ -135,15 +176,26 @@ pub fn parse_enforce_args(args: &[String]) -> Result<Option<LsmEnforceConfig>, E
             "--net-rule" => {
                 net_rules.push(parse_net_rule(iter.next().ok_or("missing --net-rule")?)?);
             }
+            "--lan-lateral-guard" => {
+                lan_lateral_guard = true;
+            }
+            "--lan-allow" => {
+                let k = parse_net_rule(iter.next().ok_or("missing --lan-allow")?)?;
+                if lan_allow_rules.contains(&k) {
+                    return Err("duplicate --lan-allow rule".into());
+                }
+                if lan_allow_rules.len() >= LSM_POLICY_CAPACITY as usize {
+                    return Err(format!(
+                        "--lan-allow rules exceed capacity ({LSM_POLICY_CAPACITY})"
+                    )
+                    .into());
+                }
+                lan_allow_rules.push(k);
+                lan_lateral_guard = true;
+            }
             "--presign-list" => {
                 let list_path = PathBuf::from(iter.next().ok_or("missing --presign-list")?);
-                let text = fs::read_to_string(&list_path)?;
-                for line in text.lines() {
-                    let trimmed = line.trim();
-                    if !trimmed.is_empty() && !trimmed.starts_with('#') {
-                        allow_exec_paths.push(PathBuf::from(trimmed));
-                    }
-                }
+                allow_exec_paths.extend(read_presign_list(&list_path)?);
             }
             "--kill-flag-file" => {
                 kill_flag_file = Some(PathBuf::from(
@@ -183,6 +235,8 @@ pub fn parse_enforce_args(args: &[String]) -> Result<Option<LsmEnforceConfig>, E
             allow_exec_paths,
             deny_file_paths,
             net_rules,
+            lan_lateral_guard,
+            lan_allow_rules,
             kill_flag_file,
             duration_secs,
             ready_file,
@@ -194,20 +248,24 @@ pub fn parse_enforce_args(args: &[String]) -> Result<Option<LsmEnforceConfig>, E
 
     let object = object.ok_or("lsm enforce requires --object PATH")?;
     let cgroup_dir = cgroup_dir.ok_or("lsm enforce requires --cgroup CGROUP_DIR")?;
-    Ok(Some(LsmEnforceConfig {
+    let cfg = LsmEnforceConfig {
         object,
         cgroup_dir,
         net_mode,
         allow_exec_paths,
         deny_file_paths,
         net_rules,
+        lan_lateral_guard,
+        lan_allow_rules,
         kill_flag_file,
         duration_secs,
         ready_file,
         pin_dir,
         keep_pinned_on_exit,
         unpin_only: false,
-    }))
+    };
+    let _ = effective_net_map_rules(&cfg)?;
+    Ok(Some(cfg))
 }
 
 const LSM_PIN_PREFIXES: [&str; 5] = [
@@ -474,52 +532,70 @@ pub fn run_lsm_enforce(args: &[String]) -> Result<(), Error> {
             let _ = fs::remove_file(p);
         }
     };
-    if let Err(err) = populate_layout(&mut bpf, offsets) {
-        rollback_created_maps(&created_map_pins);
-        return Err(err);
-    }
+    let setup_and_attach_res: Result<[OwnedLsmLink; 5], Error> = (|| {
+        populate_layout(&mut bpf, offsets)?;
 
-    {
-        let mut mode: Array<_, u32> = Array::try_from(bpf.map_mut("LSM_MODE").ok_or("LSM_MODE")?)?;
-        mode.set(0, LSM_MODE_ENFORCE, 0)?;
-        let mut net_mode: Array<_, u32> =
-            Array::try_from(bpf.map_mut("LSM_NET_MODE").ok_or("LSM_NET_MODE")?)?;
-        net_mode.set(0, cfg.net_mode, 0)?;
-        let mut bank: Array<_, u32> =
-            Array::try_from(bpf.map_mut("LSM_ACTIVE_BANK").ok_or("LSM_ACTIVE_BANK")?)?;
-        bank.set(0, 0, 0)?;
-        let mut scoped: HashMap<_, u64, u32> = HashMap::try_from(
-            bpf.map_mut("LSM_SCOPED_CGROUPS")
-                .ok_or("LSM_SCOPED_CGROUPS")?,
-        )?;
-        scoped.insert(cg_id, 1, 0)?;
+        {
+            let mut mode: Array<_, u32> =
+                Array::try_from(bpf.map_mut("LSM_MODE").ok_or("LSM_MODE")?)?;
+            mode.set(0, LSM_MODE_ENFORCE, 0)?;
+            let mut net_mode: Array<_, u32> =
+                Array::try_from(bpf.map_mut("LSM_NET_MODE").ok_or("LSM_NET_MODE")?)?;
+            net_mode.set(0, cfg.net_mode, 0)?;
+            let mut bank: Array<_, u32> =
+                Array::try_from(bpf.map_mut("LSM_ACTIVE_BANK").ok_or("LSM_ACTIVE_BANK")?)?;
+            bank.set(0, 0, 0)?;
+            let mut scoped: HashMap<_, u64, u32> = HashMap::try_from(
+                bpf.map_mut("LSM_SCOPED_CGROUPS")
+                    .ok_or("LSM_SCOPED_CGROUPS")?,
+            )?;
+            scoped.insert(cg_id, 1, 0)?;
 
-        for exec_path in &cfg.allow_exec_paths {
-            let key = file_inode_key(exec_path)?;
-            for name in ["LSM_EXEC_ALLOW_0", "LSM_EXEC_ALLOW_1"] {
-                let mut m: HashMap<_, InodeKey, u32> =
-                    HashMap::try_from(bpf.map_mut(name).ok_or(name)?)?;
-                m.insert(key, 1, 0)?;
+            for exec_path in &cfg.allow_exec_paths {
+                let key = file_inode_key(exec_path)?;
+                for name in ["LSM_EXEC_ALLOW_0", "LSM_EXEC_ALLOW_1"] {
+                    let mut m: HashMap<_, InodeKey, u32> =
+                        HashMap::try_from(bpf.map_mut(name).ok_or(name)?)?;
+                    m.insert(key, 1, 0)?;
+                }
+            }
+            for deny_path in &cfg.deny_file_paths {
+                let key = file_inode_key(deny_path)?;
+                for name in ["LSM_FILE_DENY_0", "LSM_FILE_DENY_1"] {
+                    let mut m: HashMap<_, InodeKey, u32> =
+                        HashMap::try_from(bpf.map_mut(name).ok_or(name)?)?;
+                    m.insert(key, 1, 0)?;
+                }
+            }
+            let effective_net_rules = effective_net_map_rules(&cfg)?;
+            for &net_key in &effective_net_rules {
+                for name in ["LSM_NET_DENY_0", "LSM_NET_DENY_1"] {
+                    let mut m: HashMap<_, RuleKey, u32> =
+                        HashMap::try_from(bpf.map_mut(name).ok_or(name)?)?;
+                    m.insert(net_key, 1, 0)?;
+                }
+            }
+            let lan_cfg = if cfg.lan_lateral_guard {
+                LanLateralConfig::hardened_default()
+            } else {
+                LanLateralConfig::disabled()
+            };
+            let mut lan_cfg_map: Array<_, u32> = Array::try_from(
+                bpf.map_mut("LSM_LAN_GUARD_CFG")
+                    .ok_or("LSM_LAN_GUARD_CFG")?,
+            )?;
+            lan_cfg_map.set(LAN_CFG_ENABLED, lan_cfg.enabled, 0)?;
+            lan_cfg_map.set(LAN_CFG_PORT_MASK, lan_cfg.port_mask, 0)?;
+            lan_cfg_map.set(LAN_CFG_SCOPE_MASK, lan_cfg.scope_mask, 0)?;
+            for &allow_key in &cfg.lan_allow_rules {
+                for name in ["LSM_LAN_ALLOW_0", "LSM_LAN_ALLOW_1"] {
+                    let mut m: HashMap<_, RuleKey, u32> =
+                        HashMap::try_from(bpf.map_mut(name).ok_or(name)?)?;
+                    m.insert(allow_key, 1, 0)?;
+                }
             }
         }
-        for deny_path in &cfg.deny_file_paths {
-            let key = file_inode_key(deny_path)?;
-            for name in ["LSM_FILE_DENY_0", "LSM_FILE_DENY_1"] {
-                let mut m: HashMap<_, InodeKey, u32> =
-                    HashMap::try_from(bpf.map_mut(name).ok_or(name)?)?;
-                m.insert(key, 1, 0)?;
-            }
-        }
-        for &net_key in &cfg.net_rules {
-            for name in ["LSM_NET_DENY_0", "LSM_NET_DENY_1"] {
-                let mut m: HashMap<_, RuleKey, u32> =
-                    HashMap::try_from(bpf.map_mut(name).ok_or(name)?)?;
-                m.insert(net_key, 1, 0)?;
-            }
-        }
-    }
 
-    let attach_res: Result<[OwnedLsmLink; 5], Error> = (|| {
         let link_bprm = attach_lsm_hook(&mut bpf, &btf, "lsm_bprm_check", "bprm_check_security")?;
         let link_file = attach_lsm_hook(&mut bpf, &btf, "lsm_file_open", "file_open")?;
         let link_conn = attach_lsm_hook(&mut bpf, &btf, "lsm_socket_connect", "socket_connect")?;
@@ -552,7 +628,7 @@ pub fn run_lsm_enforce(args: &[String]) -> Result<(), Error> {
             ])
         }
     })();
-    let owned_links = match attach_res {
+    let owned_links = match setup_and_attach_res {
         Ok(links) => links,
         Err(err) => {
             rollback_created_maps(&created_map_pins);
@@ -561,7 +637,7 @@ pub fn run_lsm_enforce(args: &[String]) -> Result<(), Error> {
     };
 
     let ready_json = format!(
-        "{{\"mode\":\"enforce\",\"fail_closed\":true,\"active_lsm\":\"{active_lsm}\",\"cgroup_id\":{cg_id},\"hooks\":5,\"net_mode\":\"{}\",\"allow_exec_count\":{},\"deny_file_count\":{},\"net_rule_count\":{},\"pinned\":{},\"shared_maps_pinned\":{},\"keep_pinned_on_exit\":{}}}\n",
+        "{{\"mode\":\"enforce\",\"fail_closed\":true,\"active_lsm\":\"{active_lsm}\",\"cgroup_id\":{cg_id},\"hooks\":5,\"net_mode\":\"{}\",\"allow_exec_count\":{},\"deny_file_count\":{},\"net_rule_count\":{},\"lan_lateral_guard\":{},\"lan_allow_count\":{},\"pinned\":{},\"shared_maps_pinned\":{},\"keep_pinned_on_exit\":{}}}\n",
         if cfg.net_mode == LSM_NET_MODE_ALLOWLIST {
             "allowlist"
         } else {
@@ -570,6 +646,8 @@ pub fn run_lsm_enforce(args: &[String]) -> Result<(), Error> {
         cfg.allow_exec_paths.len(),
         cfg.deny_file_paths.len(),
         cfg.net_rules.len(),
+        cfg.lan_lateral_guard,
+        cfg.lan_allow_rules.len(),
         cfg.pin_dir.is_some(),
         cfg.pin_dir.is_some(),
         cfg.keep_pinned_on_exit,
@@ -633,15 +711,88 @@ pub fn run_lsm_enforce(args: &[String]) -> Result<(), Error> {
     Ok(())
 }
 
+static READY_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+static READY_MONOTONIC_EPOCH: OnceLock<Instant> = OnceLock::new();
+
 fn write_atomic_ready(path: &Path, content: &str) -> Result<(), Error> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    if let Ok(meta) = fs::symlink_metadata(parent) {
+        if meta.is_symlink() || !meta.is_dir() {
+            return Err(format!(
+                "ready-file parent must be a non-symlink directory: {}",
+                parent.display()
+            )
+            .into());
+        }
+    } else {
         fs::create_dir_all(parent)?;
+        let meta = fs::symlink_metadata(parent)?;
+        if meta.is_symlink() || !meta.is_dir() {
+            return Err(format!(
+                "ready-file parent must be a non-symlink directory: {}",
+                parent.display()
+            )
+            .into());
+        }
     }
-    let tmp = path.with_extension(format!("pid{}.ready.tmp", std::process::id()));
-    fs::write(&tmp, content)?;
-    fs::rename(&tmp, path)?;
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && (meta.is_symlink() || !meta.is_file())
+    {
+        return Err(format!(
+            "ready-file destination must be a non-symlink regular file: {}",
+            path.display()
+        )
+        .into());
+    }
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or("ready-file path must end with a valid UTF-8 file name")?;
+    let seq = READY_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mono_nanos = READY_MONOTONIC_EPOCH
+        .get_or_init(Instant::now)
+        .elapsed()
+        .as_nanos();
+    let wall_nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let tmp = parent.join(format!(
+        ".{file_name}.pid{}.{seq}.{mono_nanos}.{wall_nanos}.ready.tmp",
+        std::process::id()
+    ));
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(crate::cli::unix_open_nofollow_flags())
+        .open(&tmp)?;
+    if let Err(err) = file
+        .write_all(content.as_bytes())
+        .and_then(|()| file.sync_all())
+    {
+        drop(file);
+        let _ = fs::remove_file(&tmp);
+        return Err(err.into());
+    }
+    drop(file);
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && (meta.is_symlink() || !meta.is_file())
+    {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!(
+            "ready-file destination must be a non-symlink regular file: {}",
+            path.display()
+        )
+        .into());
+    }
+    if let Err(err) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err.into());
+    }
     Ok(())
 }
 
@@ -662,6 +813,117 @@ mod tests {
         let k_v6 = parse_net_rule("[::1]:443/udp").unwrap();
         assert_eq!(k_v6[18], 6);
         assert_eq!(k_v6[19], UDP);
+
+        // Reject port 0 matching policy::key_with_protocol
+        for bad in [
+            "127.0.0.1:0/tcp",
+            "127.0.0.1:0/udp",
+            "127.0.0.1:0",
+            "[::1]:0/tcp",
+        ] {
+            assert!(parse_net_rule(bad).is_err(), "port 0 must fail: {bad}");
+        }
+    }
+
+    #[test]
+    fn lan_allow_syncs_into_net_allowlist_only_in_allowlist_mode() {
+        let args: Vec<String> = [
+            "--object",
+            "/tmp/ebpf.o",
+            "--cgroup",
+            "/sys/fs/cgroup/agent",
+            "--net-rule",
+            "127.0.0.1:18080/tcp",
+            "--lan-allow",
+            "10.0.0.1:6443/tcp",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let allow_cfg = parse_enforce_args(&args).unwrap().unwrap();
+        let effective = effective_net_map_rules(&allow_cfg).unwrap();
+        assert_eq!(effective.len(), 2);
+        assert!(effective.contains(&parse_net_rule("127.0.0.1:18080/tcp").unwrap()));
+        assert!(effective.contains(&parse_net_rule("10.0.0.1:6443/tcp").unwrap()));
+
+        let deny_args: Vec<String> = [
+            "--object",
+            "/tmp/ebpf.o",
+            "--cgroup",
+            "/sys/fs/cgroup/agent",
+            "--net-mode",
+            "denylist",
+            "--net-rule",
+            "198.51.100.1:443/tcp",
+            "--lan-allow",
+            "10.0.0.1:6443/tcp",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let deny_cfg = parse_enforce_args(&deny_args).unwrap().unwrap();
+        let deny_effective = effective_net_map_rules(&deny_cfg).unwrap();
+        assert_eq!(deny_effective.len(), 1);
+        assert!(deny_effective.contains(&parse_net_rule("198.51.100.1:443/tcp").unwrap()));
+    }
+
+    #[test]
+    fn write_atomic_ready_and_read_presign_list_reject_symlinks_and_oversized_inputs() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!(
+            "warden-lsm-enforce-hardening-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let ready = dir.join("ready.json");
+        write_atomic_ready(&ready, "{\"ok\":true}\n").unwrap();
+        assert_eq!(fs::read_to_string(&ready).unwrap(), "{\"ok\":true}\n");
+        let mode = fs::symlink_metadata(&ready).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+
+        // Symlink destination and symlink parent must be rejected.
+        let sym_dest = dir.join("ready-sym.json");
+        std::os::unix::fs::symlink(&ready, &sym_dest).unwrap();
+        assert!(write_atomic_ready(&sym_dest, "{}").is_err());
+
+        let real_sub = dir.join("real-sub");
+        fs::create_dir_all(&real_sub).unwrap();
+        let sym_dir = dir.join("sym-sub");
+        std::os::unix::fs::symlink(&real_sub, &sym_dir).unwrap();
+        assert!(write_atomic_ready(&sym_dir.join("out.json"), "{}").is_err());
+
+        // Presign list reader: accepts regular file, rejects symlink & oversized file.
+        let list = dir.join("presign.txt");
+        fs::write(&list, "# comment\n/usr/bin/true\n\n/usr/bin/false\n").unwrap();
+        let parsed = read_presign_list(&list).unwrap();
+        assert_eq!(
+            parsed,
+            vec![
+                PathBuf::from("/usr/bin/true"),
+                PathBuf::from("/usr/bin/false")
+            ]
+        );
+        let sym_list = dir.join("presign-sym.txt");
+        std::os::unix::fs::symlink(&list, &sym_list).unwrap();
+        assert!(read_presign_list(&sym_list).is_err());
+
+        let big_list = dir.join("presign-big.txt");
+        fs::write(&big_list, vec![b'a'; MAX_PRESIGN_LIST_BYTES + 1]).unwrap();
+        assert!(read_presign_list(&big_list).is_err());
+
+        let fifo_list = dir.join("presign.fifo");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&fifo_list)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(read_presign_list(&fifo_list).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -680,8 +942,28 @@ mod tests {
         let cfg = parse_enforce_args(&args).unwrap().unwrap();
         assert_eq!(cfg.net_mode, LSM_NET_MODE_ALLOWLIST);
         assert_eq!(cfg.net_rules.len(), 1);
+        assert!(!cfg.lan_lateral_guard);
+        assert!(cfg.lan_allow_rules.is_empty());
         assert!(cfg.pin_dir.is_none());
         assert!(!cfg.keep_pinned_on_exit);
+
+        let lan_args: Vec<String> = [
+            "--object",
+            "/tmp/ebpf.o",
+            "--cgroup",
+            "/sys/fs/cgroup/agent",
+            "--lan-lateral-guard",
+            "--lan-allow",
+            "10.0.0.1:6443/tcp",
+            "--lan-allow",
+            "[fd00::1]:22/tcp",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let lan_cfg = parse_enforce_args(&lan_args).unwrap().unwrap();
+        assert!(lan_cfg.lan_lateral_guard);
+        assert_eq!(lan_cfg.lan_allow_rules.len(), 2);
     }
 
     #[test]

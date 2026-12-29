@@ -270,6 +270,34 @@ sudo ./result/bin/veil-warden policy --allow-any-host remove 127.0.0.1 19999
   - 本ブランチでの Linux `x86_64` 実機検証、systemd 常駐（M6 後半）、配布署名・SBOM（W2）は未実施です。
   - cgroup の open 経路は `rustix::fs::openat`（`O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`）で各階層を辿り、返った FD をそのまま attach に渡して symlink 競合（TOCTOU）を抑止します。
 
+## LAN 横展開ガード（`lan-guard eval` / `lsm enforce`）
+
+RFC 1918 IPv4（`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`）・IPv4 リンクローカル（`169.254.0.0/16`）・IPv4 CGNAT（`100.64.0.0/10`）・IPv6 ULA（`fc00::/7`）・IPv6 リンクローカル（`fe80::/10`、IPv4-mapped IPv6 正規化対応）の管理ポート（`22` SSH / `445` SMB / `2049` NFS / `6443` K3s API、TCP/UDP）に対する未許可の横展開通信を検知・拒否します。
+
+- **オフライン評価（非特権・BPF ロードなし）**:
+
+  ```sh
+  veil-warden lan-guard eval \
+    --mode enforce \
+    --ports 22,445,2049,6443 \
+    --allow 10.0.0.1:6443/tcp \
+    --probe 10.0.0.2:22/tcp \
+    --probe-file probes.txt \
+    --json
+  ```
+
+- **カーネル eBPF LSM 強制適用（Linux `CONFIG_BPF_LSM=y`）**:
+
+  ```sh
+  sudo veil-warden lsm enforce \
+    --object /path/to/veil-warden-ebpf \
+    --cgroup /sys/fs/cgroup/agent.slice \
+    --lan-lateral-guard \
+    --lan-allow 10.0.0.1:6443/tcp
+  ```
+
+`--lan-allow` で明示した管理ハブ宛先は許可し、`--net-mode allowlist` 時はネットワーク許可リストにも自動同期します。
+
 ## 文書とOSSの案内
 
 [ドキュメント一覧](docs/README.md)に全資料を目的別にまとめています。[変更履歴](CHANGELOG.md)、[セキュリティ報告](SECURITY.md)、[ライセンス](LICENSE.md)、[補足と第三者の扱い](NOTICE.md)、[第三者の帰属](docs/third-party/veil-rs-MIT.txt)もこちらから辿れます。

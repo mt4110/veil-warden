@@ -5,7 +5,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     error::Error,
-    fs::{DirBuilder, File, OpenOptions},
+    fs::{DirBuilder, OpenOptions},
     io::{Read, Write},
     path::{Path, PathBuf},
     process::Command,
@@ -295,6 +295,7 @@ pub struct PolicyBundle {
     pub deny_rules: Vec<RuleKey>,
     pub tell_egress_allow: Vec<TellEgressAllow>,
     pub lsm_hooks: Vec<String>,
+    pub lan_lateral_guard: Option<crate::lan_lateral::LanLateralPolicy>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -390,6 +391,7 @@ pub fn parse_and_validate_bundle(
             "deny_rules",
             "tell_egress_allow",
             "lsm_hooks",
+            "lan_lateral_guard",
         ],
         "policy bundle",
     )?;
@@ -558,6 +560,77 @@ pub fn parse_and_validate_bundle(
         }
     }
 
+    let lan_lateral_guard = if let Some(raw_guard) = obj.get("lan_lateral_guard") {
+        let JsonValue::Obj(guard_obj) = raw_guard else {
+            return Err("field 'lan_lateral_guard' must be a JSON object".into());
+        };
+        check_allowed_keys(
+            guard_obj,
+            &["enabled", "ports", "allow_endpoints"],
+            "lan_lateral_guard",
+        )?;
+        let enabled = require_bool(guard_obj, "enabled")?;
+        let mut policy = if enabled {
+            let mut p = crate::lan_lateral::LanLateralPolicy::default_hardened();
+            p.enforce = enforce;
+            p
+        } else {
+            crate::lan_lateral::LanLateralPolicy::disabled()
+        };
+        if let Some(raw_ports) = guard_obj.get("ports") {
+            let JsonValue::Arr(items) = raw_ports else {
+                return Err("lan_lateral_guard.ports must be an array".into());
+            };
+            let mut ports = Vec::with_capacity(items.len());
+            for item in items {
+                let JsonValue::Uint(v) = item else {
+                    return Err("each lan_lateral_guard.ports entry must be an integer".into());
+                };
+                if !(1..=65535).contains(v) {
+                    return Err("lan_lateral_guard port must be in 1..=65535".into());
+                }
+                ports.push(*v as u16);
+            }
+            policy.port_mask = crate::lan_lateral::ports_to_mask(&ports)?;
+        }
+        if let Some(raw_allow) = guard_obj.get("allow_endpoints") {
+            let JsonValue::Arr(items) = raw_allow else {
+                return Err("lan_lateral_guard.allow_endpoints must be an array".into());
+            };
+            for item in items {
+                let JsonValue::Obj(ep_obj) = item else {
+                    return Err(
+                        "each lan_lateral_guard.allow_endpoints entry must be a JSON object".into(),
+                    );
+                };
+                check_allowed_keys(
+                    ep_obj,
+                    &["ip", "port", "protocol"],
+                    "lan_lateral_guard.allow_endpoints entry",
+                )?;
+                let ip = require_str(ep_obj, "ip")?;
+                let port_u64 = require_uint(ep_obj, "port")?;
+                if !(1..=65535).contains(&port_u64) {
+                    return Err(
+                        "lan_lateral_guard allow_endpoints port must be in 1..=65535".into(),
+                    );
+                }
+                let protocol = require_str(ep_obj, "protocol")?;
+                if !matches!(protocol, "tcp" | "udp") {
+                    return Err(
+                        "lan_lateral_guard allow_endpoints protocol must be tcp or udp".into(),
+                    );
+                }
+                let proto = crate::policy::parse_protocol(protocol)?;
+                let key = crate::policy::key_with_protocol(ip, &port_u64.to_string(), proto)?;
+                policy.add_allowed_endpoint(key)?;
+            }
+        }
+        Some(policy)
+    } else {
+        None
+    };
+
     Ok(PolicyBundle {
         schema,
         schema_version,
@@ -569,18 +642,13 @@ pub fn parse_and_validate_bundle(
         deny_rules,
         tell_egress_allow,
         lsm_hooks,
+        lan_lateral_guard,
     })
 }
 
 fn check_regular_bounded_file(path: &Path, label: &str) -> Result<(), Box<dyn Error>> {
-    if !crate::cli::is_regular_non_symlink(path) {
-        return Err(format!(
-            "{label} must be a regular non-symlink file: {}",
-            path.display()
-        )
-        .into());
-    }
-    let meta = std::fs::symlink_metadata(path)?;
+    let file = crate::cli::open_regular_readonly(path, label)?;
+    let meta = file.metadata()?;
     if meta.len() > MAX_BUNDLE_BYTES as u64 {
         return Err(format!(
             "{label} exceeds maximum size of {MAX_BUNDLE_BYTES} bytes: {}",
@@ -653,8 +721,14 @@ fn write_private_bundle_snapshot(bytes: &[u8]) -> Result<BundleSnapshot, Box<dyn
 }
 
 fn read_bounded_bytes(path: &Path, label: &str) -> Result<Vec<u8>, Box<dyn Error>> {
-    check_regular_bounded_file(path, label)?;
-    let file = File::open(path)?;
+    let file = crate::cli::open_regular_readonly(path, label)?;
+    if file.metadata()?.len() > MAX_BUNDLE_BYTES as u64 {
+        return Err(format!(
+            "{label} exceeds maximum size of {MAX_BUNDLE_BYTES} bytes: {}",
+            path.display()
+        )
+        .into());
+    }
     let mut buf = Vec::new();
     file.take((MAX_BUNDLE_BYTES + 1) as u64)
         .read_to_end(&mut buf)?;
@@ -1512,6 +1586,91 @@ printf '{{"verified":true,"monotonic_epoch":7,"signer_key_id":"ed25519:snap-key"
             "snapshot contents must match the exact validated bytes"
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parses_declarative_lan_lateral_guard_policy_bundle_and_rejects_invalid() {
+        let valid = r#"{
+            "schema": "veil-os-defense-policy-v1",
+            "schema_version": 1,
+            "bundle_id": "lan-lateral-hardened-v1",
+            "monotonic_epoch": 3,
+            "target_os": "linux",
+            "enforce": true,
+            "lan_lateral_guard": {
+                "enabled": true,
+                "ports": [22, 445, 2049, 6443],
+                "allow_endpoints": [
+                    { "ip": "10.0.0.1", "port": 6443, "protocol": "tcp" },
+                    { "ip": "fd00::1", "port": 22, "protocol": "tcp" }
+                ]
+            }
+        }"#;
+        let bundle = parse_and_validate_bundle(valid, 1, false).unwrap();
+        let guard = bundle.lan_lateral_guard.unwrap();
+        assert!(guard.enabled);
+        assert!(guard.enforce);
+        assert_eq!(guard.allowed_endpoints.len(), 2);
+        assert_eq!(
+            guard
+                .evaluate("10.0.0.1".parse().unwrap(), 6443, veil_warden_common::TCP)
+                .action,
+            crate::lan_lateral::LanLateralAction::Allow
+        );
+        assert_eq!(
+            guard
+                .evaluate("10.0.0.2".parse().unwrap(), 6443, veil_warden_common::TCP)
+                .action,
+            crate::lan_lateral::LanLateralAction::Deny
+        );
+
+        // Reject unsupported management port or duplicate mapped IPv4 allow endpoint
+        let bad_port = r#"{
+            "schema": "veil-os-defense-policy-v1",
+            "schema_version": 1,
+            "bundle_id": "lan-bad",
+            "monotonic_epoch": 1,
+            "target_os": "linux",
+            "enforce": true,
+            "lan_lateral_guard": { "enabled": true, "ports": [22, 80] }
+        }"#;
+        assert!(parse_and_validate_bundle(bad_port, 1, false).is_err());
+
+        let dup_allow = r#"{
+            "schema": "veil-os-defense-policy-v1",
+            "schema_version": 1,
+            "bundle_id": "lan-dup",
+            "monotonic_epoch": 1,
+            "target_os": "linux",
+            "enforce": true,
+            "lan_lateral_guard": {
+                "enabled": true,
+                "allow_endpoints": [
+                    { "ip": "10.0.0.1", "port": 6443, "protocol": "tcp" },
+                    { "ip": "::ffff:10.0.0.1", "port": 6443, "protocol": "tcp" }
+                ]
+            }
+        }"#;
+        assert!(parse_and_validate_bundle(dup_allow, 1, false).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_bounded_bytes_rejects_fifo_without_blocking() {
+        let dir =
+            std::env::temp_dir().join(format!("veil-warden-bundle-fifo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fifo = dir.join("bundle.fifo");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(read_bounded_bytes(&fifo, "bundle").is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

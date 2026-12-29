@@ -40,8 +40,50 @@ pub(crate) fn file_inode_key(path: &Path) -> Result<InodeKey, Error> {
     Ok(inode_key(st_dev_to_kernel_dev_t(meta.dev()), meta.ino()))
 }
 
+const CGROUP2_SUPER_MAGIC: i64 = 0x6367_7270;
+
 pub(crate) fn cgroup_id_of_dir(dir: &Path) -> Result<u64, Error> {
-    Ok(fs::metadata(dir)?.ino())
+    use rustix::fs::{Mode, OFlags, fstat, fstatfs, open};
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let fd = open(dir, flags, Mode::empty()).map_err(|e| {
+        format!(
+            "failed to open cgroup directory {}: {}",
+            dir.display(),
+            std::io::Error::from_raw_os_error(e.raw_os_error())
+        )
+    })?;
+    let sfs = fstatfs(&fd).map_err(|e| {
+        format!(
+            "failed to fstatfs cgroup directory {}: {}",
+            dir.display(),
+            std::io::Error::from_raw_os_error(e.raw_os_error())
+        )
+    })?;
+    if sfs.f_type != CGROUP2_SUPER_MAGIC {
+        return Err(format!(
+            "cgroup path {} is not on cgroup2 filesystem (f_type=0x{:x}, expected 0x{:x})",
+            dir.display(),
+            sfs.f_type,
+            CGROUP2_SUPER_MAGIC
+        )
+        .into());
+    }
+    let st = fstat(&fd).map_err(|e| {
+        format!(
+            "failed to fstat cgroup directory {}: {}",
+            dir.display(),
+            std::io::Error::from_raw_os_error(e.raw_os_error())
+        )
+    })?;
+    let ino = st.st_ino;
+    if ino <= 1 {
+        return Err(format!(
+            "refusing root or invalid cgroup directory {} (st_ino={ino})",
+            dir.display()
+        )
+        .into());
+    }
+    Ok(ino)
 }
 
 pub(crate) fn attach_lsm_hook(
@@ -520,5 +562,33 @@ pub fn run_lsm_bench(args: &[String]) -> Result<(), Error> {
         Ok(())
     } else {
         Err("L-03 eBPF LSM verification failed".into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cgroup_id_of_dir_rejects_non_cgroup2_and_symlinks() {
+        let dir = std::env::temp_dir().join(format!("warden-cg-id-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // Regular directory outside cgroup2 must be rejected.
+        assert!(cgroup_id_of_dir(&dir).is_err());
+
+        // Symlink to a directory must be rejected by O_NOFOLLOW.
+        let sym = dir.join("sym");
+        std::os::unix::fs::symlink(&dir, &sym).unwrap();
+        assert!(cgroup_id_of_dir(&sym).is_err());
+
+        // Root cgroup directory (if cgroup2 is mounted) must be rejected (st_ino <= 1).
+        let cg_root = Path::new("/sys/fs/cgroup");
+        if cg_root.is_dir() {
+            assert!(cgroup_id_of_dir(cg_root).is_err());
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
