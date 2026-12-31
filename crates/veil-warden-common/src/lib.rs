@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #![no_std]
+#![forbid(unsafe_code)]
 /// One per-CPU u64 slot. No packet contents or identifying data cross the boundary.
 pub const COUNTER_INDEX: u32 = 0;
 pub const COUNTER_ENTRIES: u32 = 1;
@@ -989,5 +990,230 @@ mod kani_proofs {
         } else {
             assert!(lan_v == LSM_ALLOW);
         }
+    }
+
+    const fn independent_ipv4_scope_bit(a: u8, b: u8) -> u32 {
+        if a == 10 || (a == 172 && b >= 16 && b <= 31) || (a == 192 && b == 168) {
+            LAN_SCOPE_BIT_RFC1918
+        } else if a == 169 && b == 254 {
+            LAN_SCOPE_BIT_IPV4_LINK_LOCAL
+        } else if a == 100 && b >= 64 && b <= 127 {
+            LAN_SCOPE_BIT_IPV4_CGNAT
+        } else {
+            0
+        }
+    }
+
+    const fn independent_lan_scope_bit(addr: [u8; 16], family: u8) -> u32 {
+        if family == 4 {
+            independent_ipv4_scope_bit(addr[0], addr[1])
+        } else if family == 6 {
+            let mapped = addr[0] == 0
+                && addr[1] == 0
+                && addr[2] == 0
+                && addr[3] == 0
+                && addr[4] == 0
+                && addr[5] == 0
+                && addr[6] == 0
+                && addr[7] == 0
+                && addr[8] == 0
+                && addr[9] == 0
+                && addr[10] == 0xff
+                && addr[11] == 0xff;
+            if mapped {
+                independent_ipv4_scope_bit(addr[12], addr[13])
+            } else if addr[0] == 0xfc || addr[0] == 0xfd {
+                LAN_SCOPE_BIT_IPV6_ULA
+            } else if addr[0] == 0xfe && addr[1] >= 0x80 && addr[1] <= 0xbf {
+                LAN_SCOPE_BIT_IPV6_LINK_LOCAL
+            } else {
+                0
+            }
+        } else {
+            0
+        }
+    }
+
+    #[kani::proof]
+    fn kani_lan_address_scope_bit_exhaustive_and_mapped_parity() {
+        let addr: [u8; 16] = kani::any();
+        let family: u8 = kani::any();
+
+        let bit = lan_address_scope_bit(addr, family);
+        let expected = independent_lan_scope_bit(addr, family);
+        assert!(bit == expected);
+        assert!((bit & !LAN_SCOPE_MASK_ALL) == 0);
+        // At most one scope bit is ever set.
+        assert!(bit == 0 || (bit & (bit - 1)) == 0);
+
+        // Exhaustive IPv4 <-> IPv4-mapped IPv6 equivalence across all 2^32 IPv4 addresses.
+        let v4_octets: [u8; 4] = kani::any();
+        let mut v4_buf: [u8; 16] = kani::any();
+        v4_buf[0] = v4_octets[0];
+        v4_buf[1] = v4_octets[1];
+        v4_buf[2] = v4_octets[2];
+        v4_buf[3] = v4_octets[3];
+        let mapped_v6 = [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0xff,
+            0xff,
+            v4_octets[0],
+            v4_octets[1],
+            v4_octets[2],
+            v4_octets[3],
+        ];
+        assert!(lan_address_scope_bit(v4_buf, 4) == lan_address_scope_bit(mapped_v6, 6));
+
+        // Zero false classification on loopback and public DNS/documentation addresses.
+        let lo4 = [127, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let lo4_mapped = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 127, 0, 0, 1];
+        let lo6 = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+        let cf4 = [1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let cf4_mapped = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 1, 1, 1, 1];
+        let gg4 = [8, 8, 8, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let gg4_mapped = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 8, 8, 8, 8];
+        let doc6 = [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+        assert!(lan_address_scope_bit(lo4, 4) == 0);
+        assert!(lan_address_scope_bit(lo4_mapped, 6) == 0);
+        assert!(lan_address_scope_bit(lo6, 6) == 0);
+        assert!(lan_address_scope_bit(cf4, 4) == 0);
+        assert!(lan_address_scope_bit(cf4_mapped, 6) == 0);
+        assert!(lan_address_scope_bit(gg4, 4) == 0);
+        assert!(lan_address_scope_bit(gg4_mapped, 6) == 0);
+        assert!(lan_address_scope_bit(doc6, 6) == 0);
+    }
+
+    #[kani::proof]
+    fn kani_lan_lateral_verdict_zero_leak_zero_fp_and_revocation() {
+        let addr: [u8; 16] = kani::any();
+        let family: u8 = kani::any();
+        let port: u16 = kani::any();
+        let protocol: u8 = kani::any();
+        let allowlisted: bool = kani::any();
+        let cgroup_revoked: bool = kani::any();
+        let in_scope: bool = kani::any();
+        let mode: u32 = kani::any();
+        let prior_retval: i32 = kani::any();
+
+        let cfg = LanLateralConfig::hardened_default();
+        let probe = is_lan_lateral_probe(cfg, addr, family, port, protocol);
+        let verdict_out = lsm_lan_lateral_verdict(
+            prior_retval,
+            in_scope,
+            cgroup_revoked,
+            mode,
+            cfg,
+            addr,
+            family,
+            port,
+            protocol,
+            allowlisted,
+        );
+
+        let is_prohibited_lan = independent_lan_scope_bit(addr, family) != 0;
+        let is_mgmt_port = port == 22 || port == 445 || port == 2049 || port == 6443;
+        let is_tcp_or_udp = protocol == TCP || protocol == UDP;
+
+        assert!(probe == (is_prohibited_lan && is_mgmt_port && is_tcp_or_udp));
+
+        if prior_retval != 0 {
+            assert!(verdict_out == prior_retval);
+        } else if !in_scope {
+            assert!(verdict_out == LSM_ALLOW);
+        } else if cgroup_revoked {
+            // Closed-loop cgroup revocation overrides allowlisted == true in every mode.
+            assert!(verdict_out == LSM_DENY_EPERM);
+        } else if mode != LSM_MODE_ENFORCE {
+            assert!(verdict_out == LSM_ALLOW);
+        } else if is_prohibited_lan && is_mgmt_port && is_tcp_or_udp {
+            if allowlisted {
+                // Authorized allowlisted hub passes with zero false positives.
+                assert!(verdict_out == LSM_ALLOW);
+            } else {
+                // Unauthorized LAN management probe is denied with zero leaks.
+                assert!(verdict_out == LSM_DENY_EPERM);
+            }
+        } else {
+            // Non-LAN destinations, non-management ports, and non-TCP/UDP pass with zero FP.
+            assert!(verdict_out == LSM_ALLOW);
+        }
+
+        // IPv4 <-> IPv4-mapped IPv6 full verdict and RuleKey equivalence.
+        let v4_octets: [u8; 4] = kani::any();
+        let v4_addr = [
+            v4_octets[0],
+            v4_octets[1],
+            v4_octets[2],
+            v4_octets[3],
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ];
+        let mapped_addr = [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0xff,
+            0xff,
+            v4_octets[0],
+            v4_octets[1],
+            v4_octets[2],
+            v4_octets[3],
+        ];
+        assert!(rule_key(v4_addr, 4, port, protocol) == rule_key(mapped_addr, 6, port, protocol));
+        assert!(
+            is_lan_lateral_probe(cfg, v4_addr, 4, port, protocol)
+                == is_lan_lateral_probe(cfg, mapped_addr, 6, port, protocol)
+        );
+        assert!(
+            lsm_lan_lateral_verdict(
+                prior_retval,
+                in_scope,
+                cgroup_revoked,
+                mode,
+                cfg,
+                v4_addr,
+                4,
+                port,
+                protocol,
+                allowlisted,
+            ) == lsm_lan_lateral_verdict(
+                prior_retval,
+                in_scope,
+                cgroup_revoked,
+                mode,
+                cfg,
+                mapped_addr,
+                6,
+                port,
+                protocol,
+                allowlisted,
+            )
+        );
     }
 }
